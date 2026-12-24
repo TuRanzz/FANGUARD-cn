@@ -1,0 +1,31 @@
+{
+ "ver": "p64a1",
+ "note": "锚点容忍表。min1=至少1处并全部替换；any=0或1处；opt=0处以上；exact=恰好N处（不写即默认）。客户端启动时从 cn/patch-rules.json 取一份，以后官方改页面只更新这份表，不用重打 APK。",
+ "modes": {
+  "text-fallback-1": "min1",
+  "text-fallback-2": "min1",
+  "card-name-fallback": "min1",
+  "ai-hook": "min1",
+  "act-tag": "min1",
+  "act-tag-guard": "min1",
+  "check-caption": "min1",
+  "format-tag": "min1",
+  "tag-paralysis": "min1",
+  "tag-rest": "min1",
+  "tag-collab": "min1",
+  "tag-heart": "min1",
+  "tag-energy": "min1",
+  "btn-ride": "min1",
+  "btn-guard": "min1",
+  "tag-replay": "min1",
+  "tag-click": "min1",
+  "tag-conn": "min1",
+  "sfx-on": "min1",
+  "sfx-off": "min1",
+  "deck-label-select": "min1",
+  "deck-label-crest": "min1",
+  "deck-label-ride": "min1",
+  "i18n-trim": "min1"
+ },
+ "optional": []
+}

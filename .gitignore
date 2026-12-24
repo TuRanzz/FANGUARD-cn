@@ -1,0 +1,51 @@
+# 本机凭据（勿提交）
+.dsh-creds/
+*.env
+
+# 官方原始页面与成品页面（体积大，且属于原站产物；由脚本下载 / 构建）
+index.html
+index.raw.html
+index.raw.html.gz
+dist/
+pack/工具/index.html
+pack/工具/tools/
+pack/使用说明/*.png
+pack/使用说明/*.html
+pack/decks/
+pack/seat.json
+
+# 发布产物（见 GitHub Releases）
+发布/
+kit/
+
+# 工具链 / 缓存 / 工作区
+_dev/
+_turn/
+__pycache__/
+*.pyc
+*.bak*
+*.bak-*
+*.idsig
+*.keystore
+android/*.keystore
+android/*.apk
+selfupdate/_test_out.html
+seat.json
+patch_bench.html
+鍙戝竷/
+鍙戝竷/**
+android/sdk/
+android/build/
+android/app/build/
+android/app/assets/
+android/*.apk
+selfupdate/build/
+selfupdate/app/assets/
+edgeprof/
+jobs/
+回放/
+decks/
+训练*.txt
+.patch_notes.json
+.cdn_state.json
+.seat.json
