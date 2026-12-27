@@ -1,24 +1,114 @@
 ﻿param([int]$Port = 8848)
+$FG_PATCH_TAG = 'p79-1099'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
-trap { Write-Host ''; Write-Host ('  [X] ' + $_.Exception.Message) -ForegroundColor Red; Write-Host ''; Read-Host '按回车退出' | Out-Null; exit 1 }
+trap { try { if (Get-Command Write-FgLog -ErrorAction SilentlyContinue -CommandType Function) { Write-FgLog 'ERR' 'TRAP' ('未捕获异常: ' + $_.Exception.Message + ' | 脚本=' + $_.InvocationInfo.ScriptName + ' 行=' + $_.InvocationInfo.ScriptLineNumber + ' | 语句=' + ('' + $_.InvocationInfo.Line).Trim() + ' | 栈=' + (('' + $_.ScriptStackTrace) -replace "`r?`n", ' <- ')) } } catch { }; Write-Host ''; Write-Host ('  [X] ' + $_.Exception.Message) -ForegroundColor Red; Write-Host ''; Read-Host '按回车退出' | Out-Null; exit 1 }
 
 
 
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$fgHadLogger = [bool](Get-Command Write-FgLog -ErrorAction SilentlyContinue -CommandType Function)
+if (-not $fgHadLogger) {
+    function Initialize-FgLog {
+        param([string]$Component = 'boot')
+        try {
+            if ($script:FgLogFile) { return }
+            $dir = $env:FG_LOG_DIR
+            if ([string]::IsNullOrWhiteSpace($dir)) { $dir = Join-Path $PSScriptRoot 'logs' }
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            $file = $env:FG_LOG
+            if ([string]::IsNullOrWhiteSpace($file)) {
+                $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
+                $file = Join-Path $dir ('启动_' + $ts + '.log')
+                $seq = 2
+                while (Test-Path -LiteralPath $file) { $file = Join-Path $dir ('启动_' + $ts + '_' + $seq + '.log'); $seq = $seq + 1 }
+            }
+            if (-not (Test-Path -LiteralPath $file)) { [IO.File]::WriteAllText($file, '', (New-Object System.Text.UTF8Encoding($false))) }
+            $script:FgLogFile = $file
+            $script:FgLogDir = $dir
+            $script:FgLogTxt = Join-Path $dir 'log.txt'
+            $script:FgLogComponent = $Component
+            try {
+                $logs = @(Get-ChildItem -LiteralPath $dir -Filter '启动_*.log' -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+                if ($logs.Count -gt 3) {
+                    for ($i = 3; $i -lt $logs.Count; $i++) {
+                        if ($logs[$i].FullName -ne $file) { Remove-Item -LiteralPath $logs[$i].FullName -Force -ErrorAction SilentlyContinue }
+                    }
+                }
+            } catch { }
+            try { [IO.File]::Copy($file, $script:FgLogTxt, $true) } catch { }
+        } catch { }
+    }
+
+    function Write-FgLog {
+        param([string]$Level = 'INFO', [string]$Stage = '', [string]$Message = '')
+        try {
+            if (-not $script:FgLogFile) { Initialize-FgLog }
+            $enc = New-Object System.Text.UTF8Encoding($false)
+            $text = '' + $Message
+            if ($text.Length -gt 12000) { $text = $text.Substring(0, 12000) + ' ...[单条过长已截断]' }
+            $stamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
+            $sb = New-Object System.Text.StringBuilder
+            foreach ($ln in ($text -replace "`r", '' -split "`n")) {
+                $null = $sb.Append($stamp + ' [' + $Level + '] [' + $Stage + '] ' + $ln + "`r`n")
+            }
+            [IO.File]::AppendAllText($script:FgLogFile, $sb.ToString(), $enc)
+            if ($script:FgLogTxt) { try { [IO.File]::Copy($script:FgLogFile, $script:FgLogTxt, $true) } catch { } }
+        } catch { }
+    }
+
+    function Write-FgHeader {
+        param([string]$Title = '')
+        Write-FgLog 'INFO' 'SESSION' '======================================================================'
+        Write-FgLog 'INFO' 'SESSION' ('■ ' + $Title + ' | ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'))
+        Write-FgLog 'INFO' 'SESSION' ('■ 日志文件 ' + $script:FgLogFile)
+        Write-FgLog 'INFO' 'SESSION' '======================================================================'
+    }
+
+    function Write-FgEnv {
+        param([string]$Stage = 'ENV')
+        try {
+            $adm = '?'
+            try { $adm = (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) } catch { }
+            $osCap = ''; $osArch = ''
+            try { $o = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; $osCap = '' + $o.Caption + ' ' + $o.Version + ' build ' + $o.BuildNumber; $osArch = '' + $o.OSArchitecture } catch { }
+            if (-not $osCap) { $osCap = [System.Environment]::OSVersion.VersionString }
+            $bit = '32bit'; if ([Environment]::Is64BitProcess) { $bit = '64bit' }
+            Write-FgLog 'ENV' $Stage ('操作系统=' + $osCap + ' ' + $osArch + ' | CLR=' + [System.Environment]::Version + ' | PowerShell=' + ('' + $PSVersionTable.PSVersion) + ' | 进程=' + $bit + ' | PID=' + $PID)
+            Write-FgLog 'ENV' $Stage ('用户=' + $env:USERNAME + ' | 管理员=' + $adm + ' | 区域=' + [Globalization.CultureInfo]::CurrentCulture.Name + ' | 控制台编码=' + [Console]::OutputEncoding.WebName + ' | 代码页=' + [Console]::OutputEncoding.CodePage)
+            Write-FgLog 'ENV' $Stage ('当前目录=' + (Get-Location).Path + ' | 脚本目录=' + $PSScriptRoot + ' | 日志目录=' + $script:FgLogDir)
+            Write-FgLog 'ENV' $Stage ('TEMP=' + $env:TEMP + ' | LOCALAPPDATA=' + $env:LOCALAPPDATA + ' | ProgramFiles=' + $env:ProgramFiles + ' | ProgramFiles(x86)=' + ${env:ProgramFiles(x86)})
+            Write-FgLog 'ENV' $Stage ('执行策略=' + [string](Get-ExecutionPolicy) + ' | 进程命令行=' + [Environment]::CommandLine)
+            Write-FgLog 'ENV' $Stage ('FG_LOG_DIR=' + $env:FG_LOG_DIR + ' | FG_LOG=' + $env:FG_LOG + ' | FG_LOG_FROM_BOOT=' + $env:FG_LOG_FROM_BOOT + ' | FANGUARD_NO_BROWSER=' + $env:FANGUARD_NO_BROWSER + ' | FG_DRYRUN=' + $env:FG_DRYRUN)
+            foreach ($cn in @('powershell', 'pwsh', 'curl.exe', 'python')) {
+                $g = $null
+                try { $g = Get-Command $cn -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
+                $src = '未找到'
+                if ($g) { $src = '' + $g.Source }
+                Write-FgLog 'ENV' $Stage ('Get-Command ' + $cn + ' = ' + $src)
+            }
+        } catch { Write-FgLog 'WARN' $Stage ('环境信息采集异常: ' + $_.Exception.Message) }
+    }
+}
+Initialize-FgLog 'serve'
+Write-FgLog 'STEP' 'SERVE' ('serve.ps1 进入 | 端口参数 Port=' + $Port + ' | 由 boot.ps1 启动=' + $fgHadLogger + ' | 调用行=' + ($MyInvocation.Line))
+if (-not $fgHadLogger) { Write-FgHeader 'serve.ps1 独立启动（未经过 boot.ps1）'; Write-FgEnv 'SERVE-ENV' }
 
 $index = Join-Path $root 'index.html'
 
-if (-not (Test-Path -LiteralPath $index)) {
+$fgIx = Test-Path -LiteralPath $index
+if ($fgIx) { try { $fgFi = Get-Item -LiteralPath $index; Write-FgLog 'INFO' 'SERVE' ('index.html 存在 字节=' + $fgFi.Length + ' 修改时间=' + $fgFi.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') + ' 路径=' + $index) } catch { } } else { Write-FgLog 'ERR' 'SERVE' ('找不到 index.html 路径=' + $index) }
+if (-not $fgIx) {
 
     Write-Host ''
 
     Write-Host '  [X] 找不到 index.html'
 
     Write-Host '      请把整个文件夹一起解压，不要把启动程序单独拿出来。'
+    Write-FgLog 'ERR' 'SERVE' 'index.html 缺失，退出：请完整解压整合包'
 
     Read-Host '  按回车退出'
 
@@ -144,12 +234,18 @@ function Get-PageBuildId {
 
 # ---------- 离线开关：随手放一个 offline.txt 就完全不联网（给连不上官方站的人） ----------
 $offlineFlag = Test-Path -LiteralPath (Join-Path $root 'offline.txt')
+Write-FgLog 'INFO' 'SERVE' ('离线开关 offline.txt=' + $offlineFlag)
 if ($offlineFlag) { Write-Host '  离线模式（发现 offline.txt）：不检查更新，直接用本地中文页面启动。' }
 $updPy = Join-Path $root 'tools\updater\update.py'
 
 $pyExe = Join-Path $root 'tools\python\python.exe'
 
-if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -LiteralPath $pyExe)) {
+$hasUpdPy = Test-Path -LiteralPath $updPy
+$hasPyExe = Test-Path -LiteralPath $pyExe
+Write-FgLog 'INFO' 'SERVE' ('更新器存在 update.py=' + $hasUpdPy + ' (' + $updPy + ') | python=' + $hasPyExe + ' (' + $pyExe + ')')
+if (-not $offlineFlag -and -not $hasUpdPy) { Write-FgLog 'WARN' 'SERVE' '缺少 tools\updater\update.py：本次跳过官网更新检查' }
+if (-not $offlineFlag -and -not $hasPyExe) { Write-FgLog 'WARN' 'SERVE' '缺少 tools\python\python.exe：本次跳过官网更新检查（若被杀毒隔离请恢复）' }
+if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
 
 
 
@@ -165,13 +261,17 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
         $stamp = [int][double]::Parse((Get-Date -UFormat %s))
 
+        $swCdn = [Diagnostics.Stopwatch]::StartNew()
         $r2 = Invoke-WebRequest -Uri ($cdnBase + 'latest.json?t=' + $stamp) -UseBasicParsing -TimeoutSec 6
+        $swCdn.Stop()
+        $fgCdnCode = 0; try { $fgCdnCode = [int]$r2.StatusCode } catch { }
+        Write-FgLog 'OK' 'CDN' ('云端清单取到 HTTP=' + $fgCdnCode + ' 耗时=' + $swCdn.ElapsedMilliseconds + 'ms 字节=' + (('' + $r2.Content).Length) + ' url=' + $cdnBase + 'latest.json')
 
         $m2 = [regex]::Match([string]$r2.Content, '"patchVer"\s*:\s*"([^"]+)"')
 
         if ($m2.Success) { $cdnPatch = $m2.Groups[1].Value }
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'CDN' ('云端清单获取失败 耗时=' + $(if ($swCdn) { $swCdn.ElapsedMilliseconds } else { -1 }) + 'ms URL=' + $cdnBase + 'latest.json 异常=' + $_.Exception.Message) }
 
     $statePath = Join-Path $root 'tools\updater\.cdn_state.json'
 
@@ -190,6 +290,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
     }
 
     $packChanged = ($cdnPatch -and ($cdnPatch -ne $localPatch))
+    Write-FgLog 'INFO' 'CDN' ('patchVer 云端=' + $cdnPatch + ' | 本地(.cdn_state.json)=' + $localPatch + ' | 需更新词典包=' + $packChanged + ' | state文件存在=' + (Test-Path -LiteralPath $statePath))
 
     # ---------- 页面已是成品：只发 index.html 就够，不再为词典版本号去重建 ----------
     # index.html 里一旦带 FGC-TRACKER 标记，说明这一页已经是打好中文的成品（中文与补丁脚本都
@@ -209,6 +310,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
             $pageFinished = $tail.Contains('FGC-TRACKER') -or $tail.Contains('fgct-js')
         } finally { $fsx.Close() }
     } catch { }
+    Write-FgLog 'INFO' 'SERVE' ('index.html 成品页检测 FGC-TRACKER标记=' + $pageFinished + ' 字节=' + $fsz)
     if ($pageFinished -and $packChanged) {
         Write-Host '  本地页面是打好的中文成品：只比汉化包版本，有新版就下几百 KB 词典再重打页面，不会为版本号重下整页。'
 }
@@ -245,6 +347,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
                 if (Test-Path -LiteralPath $extPath) { $extLocal = (Get-FileHash -Algorithm SHA256 -LiteralPath $extPath).Hash.ToLower() }
 
 
+                Write-FgLog 'INFO' 'EXT' ('patch-ext.js 本地sha=' + $(if ($extLocal) { $extLocal } else { '(无文件)' }) + ' 云端sha=' + $mExt.Groups[1].Value + ' 需更新=' + ($extLocal -ne $mExt.Groups[1].Value))
                 if ($extLocal -ne $mExt.Groups[1].Value) {
 
 
@@ -260,6 +363,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
                     $extNew = (Get-FileHash -Algorithm SHA256 -LiteralPath $extPath).Hash.ToLower()
 
 
+                    Write-FgLog 'OK' 'EXT' ('patch-ext.js 已下载 新sha=' + $extNew + ' 触发重打=' + ($extNew -ne $extLocal) + ' 文件=' + $extPath)
                     if ($extNew -ne $extLocal) { $packChanged = $true }
 
 
@@ -272,7 +376,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
         }
 
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'EXT' ('patch-ext.js 热更失败: ' + $_.Exception.Message) }
 
 
     # ---------- 锚点规则热更：rulesSha256 变了就单品补下（几百字节） ----------
@@ -303,6 +407,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
                 if (Test-Path -LiteralPath $rulPath) { $rulLocal = (Get-FileHash -Algorithm SHA256 -LiteralPath $rulPath).Hash.ToLower() }
 
 
+                Write-FgLog 'INFO' 'RULES' ('patch-rules.json 本地sha=' + $(if ($rulLocal) { $rulLocal } else { '(无文件)' }) + ' 云端sha=' + $mRul.Groups[1].Value + ' 需更新=' + ($rulLocal -ne $mRul.Groups[1].Value))
                 if ($rulLocal -ne $mRul.Groups[1].Value) {
 
 
@@ -325,6 +430,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
 
                         $packChanged = $true
+                        Write-FgLog 'OK' 'RULES' ('patch-rules.json 已下载 新sha=' + $rulNew)
 
 
                     }
@@ -339,7 +445,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
         }
 
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'RULES' ('patch-rules.json 热更失败: ' + $_.Exception.Message) }
 
 
 
@@ -360,6 +466,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
                 if (Test-Path -LiteralPath $bzPath) { $bzLocal = (Get-FileHash -Algorithm SHA256 -LiteralPath $bzPath).Hash.ToLower() }
 
+                Write-FgLog 'INFO' 'SERVE' ('build_zh.py 本地sha=' + $(if ($bzLocal) { $bzLocal } else { '(无文件)' }) + ' 云端sha=' + $mBz.Groups[1].Value + ' 需更新=' + ($bzLocal -ne $mBz.Groups[1].Value))
                 if ($bzLocal -ne $mBz.Groups[1].Value) {
 
                     $packChanged = $true
@@ -382,7 +489,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
                             $en = $za.Entries | Where-Object { $_.FullName -eq 'build_zh.py' } | Select-Object -First 1
 
-                            if ($en) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($en, $bzPath, $true) }
+                            if ($en) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($en, $bzPath, $true); Write-FgLog 'OK' 'SERVE' ('build_zh.py 已自愈下载 -> ' + $bzPath) } else { Write-FgLog 'WARN' 'SERVE' '云端 zip 里没有 build_zh.py 条目' }
 
                             $za.Dispose()
 
@@ -390,13 +497,13 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
                         }
 
-                    } catch { }
+                    } catch { Write-FgLog 'WARN' 'SERVE' ('build_zh.py 自愈下载失败: ' + $_.Exception.Message) }
 
                 }
 
             }
 
-        } catch { }
+        } catch { Write-FgLog 'WARN' 'SERVE' ('检测 build_zh.py 哈希失败: ' + $_.Exception.Message) }
 
     }
 
@@ -420,6 +527,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
             if ($mUpd2.Success -and (Test-Path -LiteralPath $updPath2)) {
                 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $updPath2).Hash.ToLower() -ne $mUpd2.Groups[1].Value) { $needUpd = $true }
             }
+            Write-FgLog 'INFO' 'SERVE' ('成品页启动器自愈 needServ=' + $needServ + ' needUpd=' + $needUpd + ' 云端有serve=' + $mServ.Success + ' 云端有update=' + $mUpd2.Success)
             if ($needServ -or $needUpd) {
                 $mZip2 = [regex]::Match([string]$r2.Content, '"file"\s*:\s*"([^"]+\.zip)"')
                 if ($mZip2.Success) {
@@ -438,12 +546,14 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
                     $za2.Dispose()
                     Remove-Item -LiteralPath $tmpZip2 -Force -ErrorAction SilentlyContinue
                     Write-Host '  启动器文件已同步（serve.ps1 / update.py），本次仍按当前启动器运行，下次启动生效。'
+                    Write-FgLog 'OK' 'SERVE' ('启动器文件已同步(下次启动生效) needServ=' + $needServ + ' needUpd=' + $needUpd)
                 }
             }
-        } catch { }
+        } catch { Write-FgLog 'WARN' 'SERVE' ('成品页启动器自愈失败: ' + $_.Exception.Message) }
     }
 
     $localVer = Get-PageVersion $index
+    Write-FgLog 'INFO' 'VER' ('本地页面 version=' + $localVer + ' build=' + $localBuild)
 
     $localBuild = Get-PageBuildId $index
 
@@ -453,7 +563,10 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
     try {
 
+        $swVer = [Diagnostics.Stopwatch]::StartNew()
         $r = Invoke-WebRequest -Uri 'https://fanguard-d.pages.dev/version.json' -UseBasicParsing -TimeoutSec 6
+        $swVer.Stop()
+        Write-FgLog 'OK' 'VER' ('官方 version.json 取到 耗时=' + $swVer.ElapsedMilliseconds + 'ms 内容=' + (('' + $r.Content) -replace "`r?`n", ' '))
 
         $mj = [regex]::Match([string]$r.Content, '"version"\s*:\s*"([^"]+)"')
 
@@ -463,13 +576,15 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
         if ($mf.Success) { $remoteBuild = $mf.Groups[1].Value }
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'VER' ('取官方 version.json 失败: ' + $_.Exception.Message + ' url=https://fanguard-d.pages.dev/version.json') }
 
     $verChanged = ($remoteVer -and $localVer -and ($remoteVer -ne $localVer))
 
     $buildChanged = ($remoteBuild -and $localBuild -and ($remoteBuild -ne $localBuild))
+    Write-FgLog 'INFO' 'VER' ('版本对比: 本地=' + $localVer + '/' + $localBuild + ' 远端=' + $remoteVer + '/' + $remoteBuild + ' | verChanged=' + $verChanged + ' buildChanged=' + $buildChanged + ' packChanged=' + $packChanged)
 
     if ($verChanged -or $buildChanged -or $packChanged) {
+        Write-FgLog 'STEP' 'UPDATE' ('触发更新: verChanged=' + $verChanged + ' buildChanged=' + $buildChanged + ' packChanged=' + $packChanged + ' (本地页=' + $localVer + '/' + $localBuild + ' 远端=' + $remoteVer + '/' + $remoteBuild + ' 本地包=' + $localPatch + ' 云端包=' + $cdnPatch + ')')
 
         Write-Host ''
 
@@ -499,7 +614,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
         }
 
-        $env:PYTHONIOENCODING = 'gbk'
+        $env:PYTHONIOENCODING = 'utf-8'
 
         $oldEA = $ErrorActionPreference
 
@@ -509,17 +624,23 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
             # 词典版本号没变、只是补丁脚本变了的话，update.py 会自己判「已是最新」而跳过重建，
             # 这种时候必须显式 --force，否则页面停在旧脚本打的版本上（计数器就不会出现）。
-            if ($packChanged -and -not ($verChanged -or $buildChanged)) {
-
+            $updForce = [bool]($packChanged -and -not ($verChanged -or $buildChanged))
+            $updCmdLine = '' + $pyExe + ' ' + $updPy
+            if ($updForce) { $updCmdLine = $updCmdLine + ' --force' }
+            Write-FgLog 'STEP' 'UPDATE' ('执行更新命令: ' + $updCmdLine + ' | 当前目录=' + (Get-Location).Path)
+            $swUpd = [Diagnostics.Stopwatch]::StartNew()
+            if ($updForce) {
                 $updOut = & $pyExe $updPy --force 2>&1
-
             } else {
-
                 $updOut = & $pyExe $updPy 2>&1
-
             }
+            $updRc = $LASTEXITCODE
+            $swUpd.Stop()
+            Write-FgLog 'INFO' 'UPDATE' ('update.py 退出码=' + $updRc + ' 耗时=' + [math]::Round($swUpd.Elapsed.TotalSeconds, 1) + 's 输出行数=' + (@($updOut).Count))
 
             foreach ($ln in @($updOut)) {
+                $fgLn = '' + $ln
+                if ($fgLn.Trim().Length -gt 0) { Write-FgLog 'UPD' 'UPDATE-OUT' ('rc=' + $updRc + ' ' + $fgLn) }
 
                 if ("$ln" -match '已更新|最新|下载|补丁|写字|失败|错误|Error|error|PATCH|Traceback|!|缺口|重建|汉化包') { Write-Host ('  ' + "$ln") }
 
@@ -528,6 +649,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
         } catch {
 
             Write-Host ('  更新过程出错：' + $_.Exception.Message)
+            Write-FgLog 'ERR' 'UPDATE' ('更新调用异常: ' + $_.Exception.Message + ' 位置行=' + $_.InvocationInfo.ScriptLineNumber)
 
         } finally {
 
@@ -560,26 +682,31 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
         $needPage = [bool]($verChanged -or $buildChanged)
 
         $pageDone = [bool]((-not $needPage) -or $pageOk)
+        Write-FgLog 'INFO' 'UPDATE' ('更新结果: 页面=' + $afterVer + '/' + $afterBuild + ' 汉化包=' + $afterPatch + ' | packOk=' + $packOk + ' pageOk=' + $pageOk + ' needPage=' + $needPage)
 
         if ($pageDone -and ($pageOk -or $packOk)) {
 
             Write-Host ('  [OK] 已更新到 ' + $afterVer + '（构建号 ' + $afterBuild + '，汉化包 ' + $afterPatch + '）')
+            Write-FgLog 'OK' 'UPDATE' ('更新成功: 页面=' + $afterVer + '/' + $afterBuild + ' 汉化包=' + $afterPatch)
 
         } elseif ($needPage -and -not $pageOk) {
 
             Write-Host ('  ! 官方已更新到 ' + $remoteVer + '（' + $remoteBuild + '），但这次没能重打成功，仍用旧页面启动。')
 
             Write-Host ('    本地 ' + $afterVer + ' / ' + $afterBuild + '，汉化包 ' + $afterPatch + '；对照上文输出的 PATCH FAILED 一行即可定位。')
+            Write-FgLog 'ERR' 'UPDATE' ('官方已更新但重打未成功: 本地=' + $afterVer + '/' + $afterBuild + ' 远端=' + $remoteVer + '/' + $remoteBuild + ' 汉化包=' + $afterPatch)
 
         } else {
 
             Write-Host ('  ! 本次没能完成更新（网络或官网问题），仍用旧版本启动。本地汉化包 ' + $afterPatch + '，云端 ' + $cdnPatch)
+            Write-FgLog 'ERR' 'UPDATE' ('更新未完成: 本地汉化包=' + $afterPatch + ' 云端=' + $cdnPatch + ' 页面=' + $afterVer + '/' + $afterBuild)
 
         }
 
     } elseif ($remoteVer -and $localVer) {
 
         Write-Host ('  版本 ' + $localVer + ' 已是最新。')
+        Write-FgLog 'INFO' 'UPDATE' ('本地版本已是最新: ' + $localVer + '/' + $localBuild)
 
     }
 
@@ -589,6 +716,7 @@ if ((-not $offlineFlag) -and (Test-Path -LiteralPath $updPy) -and (Test-Path -Li
 
 
 
+$portReq = $Port
 $listener = $null
 
 for ($p = $Port; $p -lt ($Port + 40); $p++) {
@@ -609,10 +737,11 @@ for ($p = $Port; $p -lt ($Port + 40); $p++) {
 
         break
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'PORT' ('端口 ' + $p + ' 绑定失败: ' + $_.Exception.Message) }
 
 }
 
+Write-FgLog 'INFO' 'PORT' ('端口协商结果: 请求=' + $portReq + ' 实际=' + $(if ($listener) { [string]$Port } else { '无可用端口' }))
 if ($null -eq $listener) {
 
     Write-Host ''
@@ -631,6 +760,7 @@ if ($null -eq $listener) {
 
     Write-Host '      3) 端口被别的软件占了（重启电脑能解决大部分情况）。'
 
+    Write-FgLog 'ERR' 'PORT' ('没有可用端口（' + $portReq + '~' + ($portReq + 39) + ' 全部绑定失败）——常见原因：杀毒/安全软件拦截本地监听、旧窗口未关、端口被占')
     Read-Host '  按回车退出'
 
     exit 1
@@ -640,6 +770,7 @@ if ($null -eq $listener) {
 
 
 $url = 'http://127.0.0.1:' + $Port + '/'
+Write-FgLog 'INFO' 'SERVE' ('本地服务地址 ' + $url)
 
 $mime = @{
 
@@ -670,6 +801,7 @@ Write-Host '  ============================================'
 Write-Host '    FANGUARD 汉化版 已启动'
 
 Write-Host ('    地址：' + $url)
+Write-FgLog 'OK' 'SERVE' ('服务已就绪 ' + $url + '（端口 ' + $Port + '）')
 
 Write-Host '    关闭这个窗口 = 停止服务，游戏窗口会自动关闭'
 
@@ -781,7 +913,7 @@ if ($packNotesText) {
 
 
 
-    try { [System.IO.File]::WriteAllText((Join-Path $root 'notes.txt'), $packNotesText, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    try { [System.IO.File]::WriteAllText((Join-Path $root 'notes.txt'), $packNotesText, (New-Object System.Text.UTF8Encoding($false))) } catch { Write-FgLog 'WARN' 'SERVE' ('写 notes.txt 失败: ' + $_.Exception.Message) }
 
 
 
@@ -812,6 +944,7 @@ $prof = Join-Path $env:LOCALAPPDATA 'FANGUARD-cn\browser'
 $browserExe = $null
 
 $useBrowser = (-not $env:FANGUARD_NO_BROWSER)
+Write-FgLog 'INFO' 'BROWSER' ('FANGUARD_NO_BROWSER=' + $env:FANGUARD_NO_BROWSER + ' -> useBrowser=' + $useBrowser)
 
 if ($useBrowser) {
 
@@ -829,7 +962,10 @@ if ($useBrowser) {
 
     foreach ($c in $candidates) {
 
-        if ($c -and (Test-Path -LiteralPath $c)) { $browserExe = $c; break }
+        $fgC = $false
+        if ($c) { try { $fgC = Test-Path -LiteralPath $c } catch { } }
+        Write-FgLog 'INFO' 'BROWSER' ('候选浏览器 ' + $c + ' 存在=' + $fgC)
+        if ($fgC) { $browserExe = $c; break }
 
     }
 
@@ -837,13 +973,14 @@ if ($useBrowser) {
 
 
 
+Write-FgLog 'INFO' 'BROWSER' ('浏览器选择结果: useBrowser=' + $useBrowser + ' 选定=' + $(if ($browserExe) { $browserExe } else { '(无，改用系统默认浏览器)' }) + ' profile=' + $prof)
 function Start-Game {
 
     param([switch]$WithWatchdog)
 
     if (-not $browserExe) {
 
-        try { Start-Process $url } catch { }
+        try { $null = Start-Process $url; Write-FgLog 'OK' 'BROWSER' ('系统默认浏览器打开 ' + $url) } catch { Write-FgLog 'ERR' 'BROWSER' ('系统默认浏览器打开失败: ' + $_.Exception.Message) }
 
         return
 
@@ -871,7 +1008,8 @@ function Start-Game {
 
     )
 
-    try { Start-Process -FilePath $browserExe -ArgumentList $bargs | Out-Null } catch { }
+    Write-FgLog 'INFO' 'BROWSER' ('启动浏览器: ' + $browserExe + ' ' + ($bargs -join ' '))
+    try { $fgBp = Start-Process -FilePath $browserExe -ArgumentList $bargs -PassThru; Write-FgLog 'OK' 'BROWSER' ('浏览器进程已创建 pid=' + $fgBp.Id) } catch { Write-FgLog 'ERR' 'BROWSER' ('浏览器启动失败: ' + $_.Exception.Message + ' exe=' + $browserExe) }
 
     if (-not $WithWatchdog) { return }
 
@@ -881,6 +1019,7 @@ function Start-Game {
 
         $watch = Join-Path $root 'watch.ps1'
 
+        Write-FgLog 'INFO' 'WATCHDOG' ('watch.ps1 存在=' + (Test-Path -LiteralPath $watch) + ' 端口=' + $Port)
         if (Test-Path -LiteralPath $watch) {
 
             $token = [guid]::NewGuid().ToString('N')
@@ -889,7 +1028,7 @@ function Start-Game {
 
             try { [System.IO.File]::WriteAllText($tokenFile, $token) } catch { $token = '' }
 
-            Start-Process -FilePath 'powershell' -WindowStyle Hidden -ArgumentList @(
+            $fgWp = Start-Process -FilePath 'powershell' -WindowStyle Hidden -ArgumentList @(
 
                 '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
 
@@ -901,11 +1040,12 @@ function Start-Game {
 
                 '-TokenFile', ('"' + $tokenFile + '"')
 
-            ) | Out-Null
+            ) -PassThru
+            Write-FgLog 'OK' 'WATCHDOG' ('看门狗已启动 pid=' + $fgWp.Id)
 
         }
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'WATCHDOG' ('启动看门狗失败: ' + $_.Exception.Message) }
 
 }
 
@@ -941,6 +1081,7 @@ function Ask-Reopen {
 
     Write-Host '  ============================================'
 
+    Write-FgLog 'STEP' 'MENU' '检测到游戏窗口已关闭，显示重开菜单（1=重新打开 0=停止服务）'
     Write-Host '    游戏窗口已关闭'
 
     Write-Host '      输入 1  →  重新打开游戏窗口'
@@ -953,15 +1094,15 @@ function Ask-Reopen {
 
         $ans = $null
 
-        try { $ans = Read-Host '  请选择 [1/0]' } catch { return $false }
+        try { $ans = Read-Host '  请选择 [1/0]' } catch { Write-FgLog 'WARN' 'MENU' ('读取用户选择失败(无控制台?): ' + $_.Exception.Message); return $false }
 
         if ($null -eq $ans) { return $false }
 
         $ans = $ans.Trim()
 
-        if ($ans -eq '1') { return $true }
+        if ($ans -eq '1') { Write-FgLog 'INFO' 'MENU' '用户选择 1：重新打开游戏窗口'; return $true }
 
-        if ($ans -eq '0' -or $ans -eq '') { return $false }
+        if ($ans -eq '0' -or $ans -eq '') { Write-FgLog 'INFO' 'MENU' '用户选择 0/回车：关闭命令行并停止服务'; return $false }
 
         Write-Host '  只能输入 1 或 0。'
 
@@ -981,9 +1122,9 @@ function Close-Game-Browser {
 
             Where-Object { $_.CommandLine -and $_.CommandLine.Contains($prof) } |
 
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-FgLog 'INFO' 'CLOSE' ('已结束游戏浏览器进程 pid=' + $_.ProcessId) } catch { } }
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'CLOSE' ('关闭游戏浏览器出错: ' + $_.Exception.Message) }
 
 }
 
@@ -1173,29 +1314,40 @@ Flatten-Decks
 
 $impPs1 = Join-Path $root 'import_decks.ps1'
 
-if (Test-Path -LiteralPath $impPs1) {
+$fgImpExists = Test-Path -LiteralPath $impPs1
+Write-FgLog 'INFO' 'IMPORT' ('import_decks.ps1 存在=' + $fgImpExists)
+if ($fgImpExists) {
 
     try {
 
+        $impEA = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        Write-FgLog 'STEP' 'IMPORT' '开始扫描并导入旧浏览器/导出文件夹里的卡组 (import_decks.ps1)'
         $impOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $impPs1 2>&1
+        $impRc = $LASTEXITCODE
+        Write-FgLog 'INFO' 'IMPORT' ('import_decks.ps1 退出码=' + $impRc)
 
         foreach ($ln in @($impOut)) {
+            $fgImpLn = '' + $ln
+            if ($fgImpLn.Trim().Length -gt 0) { Write-FgLog 'INFO' 'IMPORT-OUT' $fgImpLn }
 
             if ("$ln" -match '已导入') { Write-Host ("  " + "$ln") }
 
         }
 
-    } catch { }
+    } catch { Write-FgLog 'WARN' 'IMPORT' ('导入旧卡组异常: ' + $_.Exception.Message) } finally { try { $ErrorActionPreference = $impEA } catch { } }
 
 }
 
 
 
+Write-FgLog 'STEP' 'SERVE' ('主循环开始前启动浏览器: useBrowser=' + $useBrowser + ' profileDir=' + $prof)
 if ($useBrowser) { Start-Game -WithWatchdog }
 
 
 
 $code = 0
+Write-FgLog 'INFO' 'LOOP' ('进入主循环: 监听端口=' + $Port + '，每 1 秒探测一次游戏窗口是否存活')
 
 $graceUntil = (Get-Date).AddSeconds(12)
 
@@ -1236,10 +1388,12 @@ try {
                     }
 
                     if ($miss -ge 2) {
+                        Write-FgLog 'WARN' 'LOOP' ('游戏窗口连续 ' + $miss + ' 次探测不到（浏览器进程判定已关闭），弹出重开菜单）')
 
                         if (Ask-Reopen) {
 
                             Start-Game
+                            Write-FgLog 'INFO' 'MENU' '正在重新启动游戏窗口…'
 
                             $graceUntil = (Get-Date).AddSeconds(12)
 
@@ -1247,6 +1401,7 @@ try {
 
                         } else {
 
+                            Write-FgLog 'INFO' 'LOOP' '用户选择退出：停止本地服务（退出码 42）'
                             $code = 42
 
                             break
@@ -1619,9 +1774,14 @@ try {
 
             if ($method -ne 'HEAD') { $stream.Write($body, 0, $body.Length) }
 
+            if ($target -ne '/alive' -and $target -ne '/__alive') {
+                $fgUa = ''
+                try { $fgUm = [regex]::Match($headText, '(?im)^user-agent:\s*(.+)$'); if ($fgUm.Success) { $fgUa = $fgUm.Groups[1].Value.Trim() } } catch { }
+                Write-FgLog 'INFO' 'HTTP' ($method + ' ' + $rawTarget + ' -> ' + $status + ' 响应字节=' + $body.Length + ' UA=' + $fgUa)
+            }
             $stream.Flush()
 
-        } catch {
+        } catch { try { Write-FgLog 'ERR' 'HTTP' ('请求处理异常: ' + $_.Exception.Message + ' 行=' + $_.InvocationInfo.ScriptLineNumber) } catch { }
 
         } finally {
 
@@ -1640,8 +1800,10 @@ try {
     try { $listener.Stop() } catch { }
 
     Close-Game-Browser
+    Write-FgLog 'INFO' 'CLOSE' ('本地服务准备关闭: 停止监听端口 ' + $Port + ' 并关闭游戏浏览器')
 
 }
 
+Write-FgLog 'INFO' 'SESSION' ('serve.ps1 退出 退出码=' + $code + ' | 会话结束 ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 exit $code
 
