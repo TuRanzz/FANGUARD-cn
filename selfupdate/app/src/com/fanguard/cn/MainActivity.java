@@ -66,7 +66,7 @@ public class MainActivity extends Activity {
     private static final String HOST = "fanguard-d.pages.dev";
     private static final String TAG = "FANGUARD";
     /** 补丁器版本：patch.js / 词典 一变就改这里，让旧缓存作废（页面版本号不变时也能重打补丁）。 */
-    private static final String PATCH_VER = "p78-1098";
+    private static final String PATCH_VER = "p79-1099";
     /**
      * 云端汉化包（与电脑版启动器同一个东西）：latest.json 只有几百字节，里面写着当前汉化包版本、
      * 官方页面版本/构建号，以及一个约 600 KB 的词典压缩包。启动时只核对版本，有新版才下这个包，
