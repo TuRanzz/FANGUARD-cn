@@ -34,6 +34,8 @@ SCRIPTS = ['build_zh.py', os.path.join('selfupdate', 'patch.js')]
 EXTRA = {
     'selfupdate/update.py': 'update.py',
     'selfupdate/serve.ps1': os.path.join('pack', '工具', 'serve.ps1'),
+    # 启动器本体：热更新时随包覆盖到 工具\boot.ps1，然后 serve.ps1 提示「立即重启生效」
+    'selfupdate/boot.ps1': os.path.join('pack', '工具', 'boot.ps1'),
     # 锚点规则表（p64-anchors）：客户端从 cn/patch-rules.json 取，决定每条锚点容忍几处
     'patch-rules.json': os.path.join('pack', '工具', 'patch-rules.json'),
 }
@@ -119,6 +121,10 @@ SITE_HEADERS = """/cn/latest.json
   Cache-Control: no-store
 /cn/patch-rules.json
   Cache-Control: no-store
+/cn/patch.js
+  Cache-Control: no-store
+/cn/guide.js
+  Cache-Control: no-store
 """
 
 
@@ -184,6 +190,13 @@ def emit_site(out_dir):
     rul_src = os.path.join(ROOT, 'pack', '工具', 'patch-rules.json')
     if os.path.exists(rul_src):
         io.open(os.path.join(cn, 'patch-rules.json'), 'wb').write(io.open(rul_src, 'rb').read())
+    # 云端补丁器 / 引导页（p82-shell）：手机版新壳从云端取，取不到自动回退 APK 内置；名字无版本号，必须不缓存
+    pj_src = os.path.join(ROOT, 'selfupdate', 'patch.js')
+    if os.path.exists(pj_src):
+        io.open(os.path.join(cn, 'patch.js'), 'wb').write(io.open(pj_src, 'rb').read())
+    gd_src = os.path.join(ROOT, 'selfupdate', 'guide.js')
+    if os.path.exists(gd_src):
+        io.open(os.path.join(cn, 'guide.js'), 'wb').write(io.open(gd_src, 'rb').read())
 
     write_text(os.path.join(root, 'index.html'), site_index(latest))
     write_text(os.path.join(root, '_headers'), SITE_HEADERS)
@@ -235,6 +248,9 @@ def main():
     _ext_p = os.path.join(ROOT, 'pack', '工具', 'ext', 'patch-ext.js')
     if os.path.exists(_ext_p):
         _seed += io.open(_ext_p, 'rb').read()
+    for _extra_p in (os.path.join(ROOT, 'selfupdate', 'patch.js'), os.path.join(ROOT, 'selfupdate', 'guide.js')):
+        if os.path.exists(_extra_p):
+            _seed += io.open(_extra_p, 'rb').read()
     digest = sha256(b''.join(files[k] for k in sorted(files)) + _seed)[:8]
     zip_name = 'cn-patch_%s-%s-%s.zip' % (gv, pv, digest)  # 底包版本-补丁版本-sha8
     zip_path = os.path.join(args.out, zip_name)
@@ -279,6 +295,23 @@ def main():
             manifest['rulesVer'] = 'rules'
         manifest['rulesSha256'] = sha256(rb2)
         manifest['rulesBytes'] = len(rb2)
+
+    # ---- 手机壳子云化（p82-shell）：补丁器 / 引导页可云端替换；minShell 握手提示去 GitHub 下新版 APK ----
+    pj_src2 = os.path.join(ROOT, 'selfupdate', 'patch.js')
+    if os.path.exists(pj_src2):
+        pb = io.open(pj_src2, 'rb').read()
+        manifest['patchJsSha256'] = sha256(pb)
+        manifest['patchJsBytes'] = len(pb)
+    gd_src2 = os.path.join(ROOT, 'selfupdate', 'guide.js')
+    if os.path.exists(gd_src2):
+        gb = io.open(gd_src2, 'rb').read()
+        manifest['guideSha256'] = sha256(gb)
+        manifest['guideBytes'] = len(gb)
+    # 老 APK 不读这两个字段；新 APK（SHELL_API=2）读 minShell：云端要求更低时为 1（不弹窗），更高才提示更新。
+    manifest['minShell'] = 2
+    manifest['apkUrl'] = 'https://github.com/TuRanzz/FANGUARD-cn/releases'
+    manifest['apkNote'] = '云端汉化框架已升级，这个手机版 App 的框架版本太旧了。点「去下载」打开 GitHub 发布页，下载新版 APK 覆盖安装即可（卡组与存档保留，不用卸载）。'
+    manifest['shellApi'] = 2
 
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for k in sorted(files):

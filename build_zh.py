@@ -684,154 +684,6 @@ def _js_array_text(s, start):
     raise SystemExit('unterminated array literal')
 
 
-def _js_skip_ws(s, i):
-    n = len(s)
-    while i < n:
-        c = s[i]
-        if c in ' \t\r\n\ufeff':
-            i += 1
-        elif c == '/' and i + 1 < n and s[i + 1] == '/':
-            j = s.find('\n', i + 2)
-            i = n if j < 0 else j + 1
-        elif c == '/' and i + 1 < n and s[i + 1] == '*':
-            j = s.find('*/', i + 2)
-            if j < 0:
-                raise ValueError('unterminated comment')
-            i = j + 2
-        else:
-            break
-    return i
-
-
-def _js_read_string(s, i):
-    """Parse a JS string literal ('...', "...", `...`); returns (value, next_index)."""
-    q = s[i]
-    i += 1
-    out = []
-    n = len(s)
-    esc = {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', 'v': '\v', '0': '\0',
-           '\\': '\\', "'": "'", '"': '"', '`': '`'}
-    while i < n:
-        c = s[i]
-        if c == '\\':
-            i += 1
-            if i >= n:
-                break
-            e = s[i]
-            if e in esc:
-                out.append(esc[e])
-                i += 1
-            elif e == 'x':
-                out.append(chr(int(s[i + 1:i + 3], 16)))
-                i += 3
-            elif e == 'u':
-                if i + 1 < n and s[i + 1] == '{':
-                    j = s.index('}', i + 2)
-                    out.append(chr(int(s[i + 2:j], 16)))
-                    i = j + 1
-                else:
-                    out.append(chr(int(s[i + 1:i + 5], 16)))
-                    i += 5
-            elif e in '\r\n':
-                i += 2 if (e == '\r' and i + 1 < n and s[i + 1] == '\n') else 1
-            else:
-                out.append(e)
-                i += 1
-            continue
-        if c == q:
-            return ''.join(out), i + 1
-        if q == '`' and c == '$' and i + 1 < n and s[i + 1] == '{':
-            # 模板占位 ${...}：不执行表达式，原样保留
-            depth = 1
-            j = i + 2
-            while j < n and depth:
-                if s[j] == '{':
-                    depth += 1
-                elif s[j] == '}':
-                    depth -= 1
-                j += 1
-            out.append(s[i:j])
-            i = j
-            continue
-        out.append(c)
-        i += 1
-    raise ValueError('unterminated JS string literal')
-
-
-def _js_parse_value(s, i):
-    """纯 Python 的 JS 字面量解析：数组/对象/字符串/数字/true/false/null/undefined。"""
-    i = _js_skip_ws(s, i)
-    if i >= len(s):
-        raise ValueError('unexpected end of JS literal')
-    c = s[i]
-    if c == '[':
-        i += 1
-        out = []
-        while True:
-            i = _js_skip_ws(s, i)
-            if i < len(s) and s[i] == ']':
-                return out, i + 1
-            v, i = _js_parse_value(s, i)
-            out.append(v)
-            i = _js_skip_ws(s, i)
-            if i < len(s) and s[i] == ',':
-                i += 1
-                continue
-            if i < len(s) and s[i] == ']':
-                return out, i + 1
-            raise ValueError('expected , or ] at %d' % i)
-    if c == '{':
-        i += 1
-        out = {}
-        while True:
-            i = _js_skip_ws(s, i)
-            if i < len(s) and s[i] == '}':
-                return out, i + 1
-            if i < len(s) and s[i] in '"\'':
-                key, i = _js_read_string(s, i)
-            else:
-                m = re.compile(r'[A-Za-z_$][A-Za-z0-9_$]*').match(s, i)
-                if not m:
-                    raise ValueError('bad object key at %d' % i)
-                key, i = m.group(0), m.end()
-            i = _js_skip_ws(s, i)
-            if i < len(s) and s[i] == ':':
-                i += 1
-                v, i = _js_parse_value(s, i)
-            else:
-                v = key
-            out[key] = v
-            i = _js_skip_ws(s, i)
-            if i < len(s) and s[i] == ',':
-                i += 1
-                continue
-            if i < len(s) and s[i] == '}':
-                return out, i + 1
-            raise ValueError('expected , or } at %d' % i)
-    if c in '"\'' or c == '`':
-        return _js_read_string(s, i)
-    for lit, val in (('true', True), ('false', False), ('null', None), ('undefined', None)):
-        if s.startswith(lit, i):
-            return val, i + len(lit)
-    m = re.compile(r'[+-]?(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)').match(s, i)
-    if m:
-        t = m.group(0)
-        if len(t) > 2 and t[0] in '+-' and t[1] == '0' and t[2] in 'xXoObB':
-            sign = -1 if t[0] == '-' else 1
-            base = t[2:3].lower()
-            return sign * int(t[3:], {'x': 16, 'o': 8, 'b': 2}[base]), m.end()
-        return (float(t) if any(ch in t for ch in '.eE') else int(t)), m.end()
-    raise ValueError('unexpected JS token %r at %d' % (s[i:i + 20], i))
-
-
-def _js_literal_parse(text):
-    v, i = _js_parse_value(text, 0)
-    i = _js_skip_ws(text, i)
-    if text[i:].strip():
-        raise ValueError('trailing chars after JS literal at %d' % i)
-    return v
-
-
 def patch_text_table(s, zh_ui, zh_extra=None):
     i = s.find('TEXT2=[')
     if i < 0:
@@ -841,12 +693,20 @@ def patch_text_table(s, zh_ui, zh_extra=None):
         arr, end = json.JSONDecoder().raw_decode(s[start:])
         span_end = start + end
     except Exception:
-        # 官方 TEXT2 混用单引号 / 反引号模板 / 转义，不是严格 JSON。
-        # 以前在这里回退到 node 解析 —— 但分发包不带 node，用户机器上直接
-        # FileNotFoundError → 界面词表整段跳过（按钮变英文）。改成纯 Python 解析。
         arr_txt = _js_array_text(s, start)
         span_end = start + len(arr_txt)
-        arr = _js_literal_parse(arr_txt)
+        tmp = os.path.join(HERE, '_t2_tmp.js')
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write('const a=' + arr_txt + ';process.stdout.write(JSON.stringify(a));')
+        import subprocess
+        out = subprocess.run(['node', tmp], capture_output=True)
+        if out.returncode != 0:
+            raise SystemExit('node parse TEXT2 failed: ' + out.stderr.decode('utf-8', 'replace')[:300])
+        arr = json.loads(out.stdout.decode('utf-8'))
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
     out_rows, missing = [], 0
     for row in arr:
         ko, en, ja = row[0], row[1], row[2]

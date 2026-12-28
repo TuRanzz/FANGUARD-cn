@@ -198,6 +198,7 @@ def pack_files_stale(meta):
               ('selfupdate/update.py', os.path.abspath(__file__))]
     if PAGE_ONLY:
         checks.append(('selfupdate/serve.ps1', os.path.join(GAME_ROOT, 'serve.ps1')))
+        checks.append(('selfupdate/boot.ps1', os.path.join(GAME_ROOT, 'boot.ps1')))
     for member, path in checks:
         want = ((files.get(member) or {}).get('sha256') or '').lower()
         if not want:
@@ -230,6 +231,8 @@ def apply_cdn_pack(meta):
     with open(tmp, 'wb') as f:
         f.write(raw)
     updated = []
+    boot_changed = False
+    _meta_files = meta.get('files') or {}
     with zipfile.ZipFile(tmp) as z:
         names = z.namelist()
         for path in names:
@@ -246,6 +249,8 @@ def apply_cdn_pack(meta):
                    ('build_zh.py', os.path.join(ROOT, 'build_zh.py'))]
         if PAGE_ONLY:
             self_up.append(('selfupdate/serve.ps1', os.path.join(GAME_ROOT, 'serve.ps1')))
+            # 启动器本体也随包升级（只在分发包里）：覆盖后由 serve.ps1 提示「立即重启生效」
+            self_up.append(('selfupdate/boot.ps1', os.path.join(GAME_ROOT, 'boot.ps1')))
         # 锚点规则表（p64-anchors）：几百字节，随包一起换。它决定了「官方改页面时能不能自动过」，
         # 不换的话老机器还是会因为某条锚点从 1 处变 2 处直接 PATCH FAILED。
         if 'patch-rules.json' in names:
@@ -257,6 +262,10 @@ def apply_cdn_pack(meta):
             if member not in names:
                 continue
             data = z.read(member)
+            _exp = (((_meta_files.get(member) or {}).get('sha256')) or '').lower()
+            if _exp and hashlib.sha256(data).hexdigest() != _exp:
+                print(f'  ! 包内 {member} 的 sha256 与清单不符，跳过替换')
+                continue
             if os.path.exists(dst) and open(dst, 'rb').read() == data:
                 continue
             try:
@@ -267,7 +276,17 @@ def apply_cdn_pack(meta):
                 f.write(data)
             updated.append(os.path.basename(dst) + '(更新器)')
             print(f'  更新器已升级: {os.path.basename(dst)}')
+            if PAGE_ONLY and member == 'selfupdate/boot.ps1':
+                boot_changed = True
     os.remove(tmp)
+    if boot_changed:
+        # 给 serve.ps1 留标记：它会在更新流程结束时提示「现在重启生效」
+        try:
+            with open(os.path.join(GAME_ROOT, '.boot_updated'), 'w', encoding='utf-8') as f:
+                f.write(time.strftime('%Y-%m-%d %H:%M:%S'))
+            print('  启动器本体已更新 (boot.ps1)，重启后生效')
+        except Exception as e:
+            print(f'  ! 写重启标记失败（{e}）')
     print(f'  汉化包 {name}（{len(raw):,} bytes, sha256 校验通过），更新词典 {len(updated)} 个')
     return bool(updated)
 
@@ -454,7 +473,7 @@ def zip_name():
         v = page_version(open(SRC, encoding='utf-8').read())
     except Exception:
         v = '1.0.unknown'
-    return 'FANGUARD汉化版_%s-%s[实验性网络下发汉化包更新].zip' % (v, local_patch_tag())
+    return 'FANGUARD汉化版_%s-%s[实验性全文件自愈].zip' % (v, local_patch_tag())
 
 
 def sync_updater(data_root=None):

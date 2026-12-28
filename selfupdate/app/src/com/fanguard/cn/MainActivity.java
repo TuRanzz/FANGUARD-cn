@@ -66,7 +66,11 @@ public class MainActivity extends Activity {
     private static final String HOST = "fanguard-d.pages.dev";
     private static final String TAG = "FANGUARD";
     /** 补丁器版本：patch.js / 词典 一变就改这里，让旧缓存作废（页面版本号不变时也能重打补丁）。 */
-    private static final String PATCH_VER = "p80-1100";
+    private static final String PATCH_VER = "p82-1100";
+    /** 壳子协议版本（p82-shell 起）：2 = patch.js / guide.js / patch-ext.js / patch-rules.json 都可云端下发，
+     *  并与云端 latest.json 的 minShell 握手；云端要求更高时只提示去 GitHub 下新版 APK。 */
+    private static final int SHELL_API = 2;
+    private static final String GITHUB_RELEASES = "https://github.com/TuRanzz/FANGUARD-cn/releases/latest";
     /**
      * 云端汉化包（与电脑版启动器同一个东西）：latest.json 只有几百字节，里面写着当前汉化包版本、
      * 官方页面版本/构建号，以及一个约 600 KB 的词典压缩包。启动时只核对版本，有新版才下这个包，
@@ -113,6 +117,15 @@ public class MainActivity extends Activity {
     private File extVerFile; // 已落盘的扩展脚本版本号，避免每次启动重复下载
     private File rulesFile;   // 云端锚点规则表（p64-anchors）：官方改页面时只换这份几百字节的表
     private File rulesVerFile; // 已落盘的规则表版本号
+    private File patchJsFile;  // 云端补丁器（p82-shell）：files/ext/patch.js，优先于 assets/patch.js
+    private File patchJsVerFile; // 已落盘的云端补丁器 sha256
+    private File guideFile;    // 云端引导脚本（p82-shell）：files/ext/guide.js
+    private File guideVerFile; // 已落盘的云端引导脚本 sha256
+    /** 云端 latest.json 的壳子握手字段（p82-shell）。 */
+    private volatile int minShellFromCloud = 0;
+    private volatile String apkUrlFromCloud = null;
+    private volatile String apkNoteFromCloud = null;
+    private boolean shellPromptShown = false;
     private File notesFile;  // 上一版「这次更新了什么」，离线也能看
     private volatile String notesText = null;
     private String notesVer = null;
@@ -150,6 +163,10 @@ public class MainActivity extends Activity {
         notesFile = new File(packDir, "notes.txt");
         rulesFile = new File(extDir, "patch-rules.json");
         rulesVerFile = new File(extDir, "rulesver.txt");
+        patchJsFile = new File(extDir, "patch.js");
+        patchJsVerFile = new File(extDir, "patchjsver.txt");
+        guideFile = new File(extDir, "guide.js");
+        guideVerFile = new File(extDir, "guidever.txt");
 
         buildWebView();
         setContentView(web);
@@ -176,6 +193,9 @@ public class MainActivity extends Activity {
         savePackNotes();                                // 「这次更新了什么」先落盘，离线/下次启动也能看到
         final boolean extChanged = fetchExt();
         final boolean rulesChanged = fetchRules();     // 云端锚点规则（p64+）：换了也得重打一次          // 云端扩展脚本（p37+）：换了就得重打一次页面
+        final boolean patchJsChanged = fetchPatchJs();  // 云端补丁器（p82-shell）：换了也得重打一次
+        fetchGuide();                                  // 云端引导脚本（p82-shell）：只在重打时被加载页用到
+        maybeShowShellUpdatePrompt();                  // 云端要求更新的壳子协议 → 弹窗提示去 GitHub 下新版 APK
         boolean packDownloaded = false;
         if (packVer != null) {
             String have = readText(packInfo);
@@ -196,7 +216,7 @@ public class MainActivity extends Activity {
                     String curBuild = pageBuildId(cacheIndex);
                     boolean buildChanged = liveBuild != null && curBuild != null
                             && !liveBuild.equals(curBuild);
-                    if (!v.equals(cur) || !PATCH_VER.equals(curPatch) || buildChanged || packChanged || extChanged || rulesChanged) {
+                    if (!v.equals(cur) || !PATCH_VER.equals(curPatch) || buildChanged || packChanged || extChanged || rulesChanged || patchJsChanged) {
                         // 版本变了 / 补丁器升级 / 词典更新：先把旧页留成 index.prev 再让引导页重打。
                         // 旧实现是直接 delete —— 重打失败（内存不足、网络断）就没有任何可用的页面，
                         // 用户会卡在空白/半成品界面（2026-11-04 1.0.71 事故）。留一份兜底。
@@ -368,7 +388,17 @@ public class MainActivity extends Activity {
             if (!repatchPending && prevIndex != null && prevIndex.isFile()) return serveFile(prevIndex, "text/html");
             return serveAsset("index.html");
         }
-        if ("/patch.js".equals(p)) return serveAsset("patch.js");
+        if ("/patch.js".equals(p)) {
+            // 云端补丁器（p82-shell）：files/ext/patch.js 优先；?fb=asset 强制用 APK 内置的那份兜底
+            if (u.getQueryParameter("fb") != null) return serveAsset("patch.js");
+            if (patchJsFile != null && patchJsFile.isFile()) return serveFile(patchJsFile, "text/javascript");
+            return serveAsset("patch.js");
+        }
+        if ("/guide.js".equals(p)) {
+            // 云端引导脚本（p82-shell）：只由加载页 fetch 后执行；没有就 404 → 加载页走内置兜底
+            if (guideFile != null && guideFile.isFile()) return serveFile(guideFile, "text/javascript");
+            return plain(404, "no guide");
+        }
         if ("/patch-ext.js".equals(p)) {
             // 云端扩展脚本（p37-remote）：启动时由 fetchExt() 同步到 files/ext，patch.js 读它注入页面
             if (extFile != null && extFile.isFile()) return serveFile(extFile, "text/javascript");
@@ -558,8 +588,136 @@ public class MainActivity extends Activity {
         String json = httpGet(CDN_BASE + "latest.json?t=" + System.currentTimeMillis(), 32, 15000, 20000, 2);
         if (json == null) return null;
         packMetaJson = json;
+        parseShellMeta(json);
         Matcher m = Pattern.compile("\"patchVer\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
         return m.find() ? m.group(1) : null;
+    }
+
+    /** 解析 latest.json 里的壳子握手字段（p82-shell）；老清单没有这些字段时保持默认值。 */
+    private void parseShellMeta(String json) {
+        try {
+            Matcher m = Pattern.compile("\"minShell\"\\s*:\\s*(\\d+)").matcher(json);
+            if (m.find()) minShellFromCloud = Integer.parseInt(m.group(1));
+            Matcher u = Pattern.compile("\"apkUrl\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+            if (u.find()) apkUrlFromCloud = u.group(1);
+            Matcher n = Pattern.compile("\"apkNote\"\\s*:\\s*\"([^\"]*)\"").matcher(json);
+            if (n.find()) apkNoteFromCloud = n.group(1);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 云端要求更高的壳子协议时，弹一次提示，去 GitHub 发布页下新版 APK。 */
+    private void maybeShowShellUpdatePrompt() {
+        if (minShellFromCloud <= SHELL_API || shellPromptShown) return;
+        shellPromptShown = true;
+        final String url = (apkUrlFromCloud != null && apkUrlFromCloud.length() > 8) ? apkUrlFromCloud : GITHUB_RELEASES;
+        final String msg = (apkNoteFromCloud != null && !apkNoteFromCloud.isEmpty()) ? apkNoteFromCloud
+                : "云端汉化框架已升级，这个手机版 App 的框架版本太旧了。\n\n点「去下载」打开 GitHub 发布页，下载新版 APK 覆盖安装即可（卡组与存档保留，不用卸载）。";
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("手机版框架需要更新")
+                            .setMessage(msg)
+                            .setPositiveButton("去下载", new android.content.DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(android.content.DialogInterface d, int w) {
+                                    try {
+                                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                                    } catch (Exception e) {
+                                        toast("没有可用的浏览器，请手动打开：" + url);
+                                    }
+                                }
+                            })
+                            .setNegativeButton("稍后再说", null)
+                            .setCancelable(true)
+                            .show();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    /** 云端补丁器（p82-shell）：latest.json 有 patchJsSha256 才拉；拉到并校验通过就覆盖 files/ext/patch.js。
+     *  返回 true 表示换了新补丁器，页面要重打一次。加载页若发现云端 patch.js 没定义 __VGPATCH 会自动回退内置版。 */
+    private boolean fetchPatchJs() {
+        try {
+            String json = packMetaJson;
+            if (json == null || patchJsFile == null) return false;
+            Matcher sm = Pattern.compile("\"patchJsSha256\"\\s*:\\s*\"([0-9a-f]{64})\"").matcher(json);
+            if (!sm.find()) return false;
+            String want = sm.group(1).toLowerCase();
+            String have = readText(patchJsVerFile).trim().toLowerCase();
+            if (want.equals(have) && patchJsFile.isFile()) return false;
+            byte[] b = httpGetBytes(CDN_BASE + "patch.js?t=" + System.currentTimeMillis(), 2);
+            if (b == null || b.length < 1000) return false;
+            if (!want.equals(sha256Hex(b))) {
+                lastHttpError = "补丁器校验失败";
+                return false;
+            }
+            File dir = patchJsFile.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            File tmp = new File(dir, "patch.js.new");
+            if (!writeBytes(tmp, b)) return false;
+            File prev = new File(dir, "patch.js.prev");
+            if (patchJsFile.isFile()) {
+                if (prev.exists()) prev.delete();
+                patchJsFile.renameTo(prev);
+            }
+            if (!tmp.renameTo(patchJsFile)) {
+                if (!writeBytes(patchJsFile, b)) return false;
+                tmp.delete();
+            }
+            writeText(patchJsVerFile, want);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 云端引导脚本（p82-shell）：latest.json 有 guideSha256 才拉；拉到就写 files/ext/guide.js。
+     *  它不影响已写好的页面，重打时才被加载页加载，所以不触发重打。 */
+    private void fetchGuide() {
+        try {
+            String json = packMetaJson;
+            if (json == null || guideFile == null) return;
+            Matcher sm = Pattern.compile("\"guideSha256\"\\s*:\\s*\"([0-9a-f]{64})\"").matcher(json);
+            if (!sm.find()) return;
+            String want = sm.group(1).toLowerCase();
+            String have = readText(guideVerFile).trim().toLowerCase();
+            if (want.equals(have) && guideFile.isFile()) return;
+            byte[] b = httpGetBytes(CDN_BASE + "guide.js?t=" + System.currentTimeMillis(), 2);
+            if (b == null || b.length < 200) return;
+            if (!want.equals(sha256Hex(b))) {
+                lastHttpError = "引导脚本校验失败";
+                return;
+            }
+            File dir = guideFile.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            File tmp = new File(dir, "guide.js.new");
+            if (!writeBytes(tmp, b)) return;
+            if (!tmp.renameTo(guideFile)) {
+                if (!writeBytes(guideFile, b)) return;
+                tmp.delete();
+            }
+            writeText(guideVerFile, want);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean writeBytes(File f, byte[] data) {
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(f);
+            fos.write(data);
+            fos.flush();
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (fos != null) { try { fos.close(); } catch (Exception ignored) { } }
+        }
     }
 
     /**

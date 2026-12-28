@@ -1,5 +1,5 @@
-﻿param([int]$Port = 8848)
-$FG_PATCH_TAG = 'p80-1100'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
+param([int]$Port = 8848)
+$FG_PATCH_TAG = 'p82-1100'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
@@ -247,7 +247,9 @@ if (-not $offlineFlag -and -not $hasUpdPy) { Write-FgLog 'WARN' 'SERVE' '缺少 
 if (-not $offlineFlag -and -not $hasPyExe) { Write-FgLog 'WARN' 'SERVE' '缺少 tools\python\python.exe：本次跳过官网更新检查（若被杀毒隔离请恢复）' }
 if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
 
-
+    # 只认本次更新写下的「启动器已被覆盖」标记；上次残留的旧标记先清掉
+    $bootUpdFlag = Join-Path $root '.boot_updated'
+    try { if (Test-Path -LiteralPath $bootUpdFlag) { Remove-Item -LiteralPath $bootUpdFlag -Force } } catch { }
 
     # ---------- 先问 CDN：汉化包（词典）有没有新版 ----------
 
@@ -710,6 +712,61 @@ if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
 
     }
 
+    # ---------- 启动器已被覆盖时：询问是否立即重启（不重启也行，下次启动自然生效）----------
+    if (Test-Path -LiteralPath $bootUpdFlag) {
+        try { Remove-Item -LiteralPath $bootUpdFlag -Force } catch { }
+        try {
+            $fgWantRestart = $false
+            $fgNonInteractive = $false
+            try { $fgNonInteractive = [Console]::IsInputRedirected } catch { }
+            if ($env:FG_NO_RESTART_PROMPT -eq '1' -or $env:FANGUARD_NO_BROWSER -eq '1' -or $env:FG_DRYRUN -eq '1' -or $fgNonInteractive) {
+                Write-Host '  启动器文件已更新（boot.ps1），下次启动生效。' -ForegroundColor Yellow
+                Write-FgLog 'INFO' 'RESTART' '启动器已覆盖：非交互环境，跳过重启提示'
+            } else {
+                Write-Host ''
+                Write-Host '  启动器文件已更新（boot.ps1），需要重启后才会生效。' -ForegroundColor Yellow
+                $fgAns = Read-Host '  现在重启启动器吗？直接回车 / Y 立即重启，输入 N 下次启动生效'
+                $fgAns = ('' + $fgAns).Trim()
+                if ($fgAns -eq '' -or $fgAns -match '^(?i)(y|yes|是)$') { $fgWantRestart = $true }
+            }
+            Write-FgLog 'INFO' 'RESTART' ('启动器已覆盖：提示结果 wantRestart=' + $fgWantRestart)
+            if ($fgWantRestart) {
+                $fgOldCmdPid = 0
+                try {
+                    $fgMe = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID) -ErrorAction Stop
+                    if ($fgMe -and $fgMe.ParentProcessId) {
+                        $fgPar = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $fgMe.ParentProcessId) -ErrorAction SilentlyContinue
+                        if ($fgPar -and ($fgPar.Name -match '^cmd(\.exe)?$')) { $fgOldCmdPid = [int]$fgPar.ProcessId }
+                    }
+                } catch { }
+                $fgGameRoot = Split-Path -Parent $root
+                $fgLauncher = Join-Path $fgGameRoot '启动汉化版.cmd'
+                if (-not (Test-Path -LiteralPath $fgLauncher)) {
+                    Write-FgLog 'WARN' 'RESTART' ('找不到启动脚本，改为下次启动生效: ' + $fgLauncher)
+                    Write-Host '  找不到 启动汉化版.cmd，本次继续运行；下次启动自动用新启动器。' -ForegroundColor DarkGray
+                } else {
+                    $fgHelper = Join-Path $root '_restart_launcher.cmd'
+                    $fgHl = @(
+                        '@echo off'
+                        'chcp 65001 >nul 2>nul'
+                        'ping -n 3 127.0.0.1 >nul'
+                        ('start "" cmd /c ""' + $fgLauncher + '""')
+                        'ping -n 2 127.0.0.1 >nul'
+                    )
+                    if ($fgOldCmdPid -gt 0) { $fgHl += ('taskkill /F /PID ' + $fgOldCmdPid + ' >nul 2>nul') }
+                    [IO.File]::WriteAllText($fgHelper, ($fgHl -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+                    Write-FgLog 'STEP' 'RESTART' ('立即重启：helper=' + $fgHelper + ' oldCmdPid=' + $fgOldCmdPid + ' launcher=' + $fgLauncher)
+                    Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', ('"' + $fgHelper + '"') -WorkingDirectory $fgGameRoot | Out-Null
+                    Write-Host '  正在重启启动器…（旧的这个窗口会自动关掉）' -ForegroundColor Green
+                    Start-Sleep -Milliseconds 300
+                    exit 0
+                }
+            } else {
+                Write-Host '  好的，本次继续用当前启动器；下次启动自动用新启动器。' -ForegroundColor DarkGray
+            }
+        } catch { Write-FgLog 'WARN' 'RESTART' ('重启提示处理异常: ' + $_.Exception.Message) }
+    }
+
     Write-Host ''
 
 }
@@ -804,6 +861,8 @@ Write-Host ('    地址：' + $url)
 Write-FgLog 'OK' 'SERVE' ('服务已就绪 ' + $url + '（端口 ' + $Port + '）')
 
 Write-Host '    关闭这个窗口 = 停止服务，游戏窗口会自动关闭'
+Write-Host '    GitHub  ：https://github.com/TuRanzz/FANGUARD-cn'
+Write-Host '    爱发电  ：https://ifdian.net/a/TRzhizhang_FANGUARD'
 
 Write-Host '  ============================================'
 
