@@ -1,4 +1,4 @@
-param([int]$Port = 8848)
+﻿param([int]$Port = 8848)
 $FG_PATCH_TAG = 'p83-1100'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }

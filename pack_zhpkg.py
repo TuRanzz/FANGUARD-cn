@@ -231,7 +231,11 @@ def main():
         if not os.path.exists(p):
             print('跳过缺失文件:', src)
             continue
-        files[ins.replace(os.sep, '/')] = io.open(p, 'rb').read()
+        _data = io.open(p, 'rb').read()
+        # Windows PowerShell 5.1 会把无 BOM 的 UTF-8 当 ANSI 读：中文串乱码 → 解析失败 → 启动秒退
+        if ins.lower().endswith('.ps1') and _data[:3] != b'\xef\xbb\xbf':
+            _data = b'\xef\xbb\xbf' + _data
+        files[ins.replace(os.sep, '/')] = _data
 
     names = json.loads(files['zh_names.json'].decode('utf-8'))
     texts = json.loads(files['zh_text.json'].decode('utf-8'))
