@@ -1,5 +1,5 @@
 param([int]$Port = 8848)
-$FG_PATCH_TAG = 'p82-1100'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
+$FG_PATCH_TAG = 'p83-1100'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
@@ -1722,6 +1722,35 @@ try {
                 $ctype = 'application/json; charset=utf-8'
 
                 $body = [System.Text.Encoding]::UTF8.GetBytes('{"ok":true}')
+
+            } elseif ($rel -eq '__replay_save' -and $method -eq 'POST') {
+
+                # 对局结束自动保存回放（p83）：页面把导出的回放 blob 原样 POST 过来，落到 工具\自保存的对局回放
+                $repName = ''
+                try { if ($rawTarget -match '[?&]name=([^&]+)') { $repName = [System.Uri]::UnescapeDataString($Matches[1]) } } catch { $repName = '' }
+                $repName = ($repName -replace '[\\/:*?"<>|\x00-\x1f]', '').Trim().TrimEnd('.')
+                if ([string]::IsNullOrWhiteSpace($repName)) { $repName = '回放_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.json' }
+                if ($repName.Length -gt 120) { $repName = $repName.Substring($repName.Length - 120) }
+                if (-not ($repName -match '\.(json|json\.gz)$')) { $repName = $repName + '.json' }
+                if ($bodyLen -le 0 -or $bodyLen -gt 52428800) {
+                    $status = '400 Bad Request'
+                    $ctype = 'application/json; charset=utf-8'
+                    $body = [System.Text.Encoding]::UTF8.GetBytes('{"ok":false,"error":"bad replay"}')
+                } else {
+                    try {
+                        $repDir = Join-Path $root '自保存的对局回放'
+                        if (-not (Test-Path -LiteralPath $repDir)) { New-Item -ItemType Directory -Path $repDir -Force | Out-Null }
+                        $repFile = Join-Path $repDir $repName
+                        [System.IO.File]::WriteAllBytes($repFile, $bodyBytes)
+                        Write-FgLog 'INFO' 'REPLAY' ('对局结束自动保存回放: ' + $repFile + ' 字节=' + $bodyLen)
+                        $ctype = 'application/json; charset=utf-8'
+                        $body = [System.Text.Encoding]::UTF8.GetBytes('{"ok":true}')
+                    } catch {
+                        $status = '500 Internal Server Error'
+                        $ctype = 'application/json; charset=utf-8'
+                        $body = [System.Text.Encoding]::UTF8.GetBytes('{"ok":false}')
+                    }
+                }
 
             } elseif ($rel -eq 'alive') {
 

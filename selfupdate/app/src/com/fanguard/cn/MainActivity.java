@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.provider.DocumentsContract;
 import android.content.pm.ActivityInfo;
 import android.content.res.AssetManager;
 import android.graphics.Color;
@@ -60,13 +62,14 @@ public class MainActivity extends Activity {
 
     private static final int REQ_FILE = 1001;
     private static final int REQ_IMPORT = 4711;   // p39-import：手动导入页面文件
+    private static final int REQ_FOLDER = 4712;   // p83-replay：自选「回放/日志」保存文件夹（SAF 目录授权）
 
     // 虚拟域名：页面需要真正的 https 源（localStorage 可用；多人大厅还校验 Origin，
     // 只接受官方主机名，http://fanguard.local 会被大厅 403）。
     private static final String HOST = "fanguard-d.pages.dev";
     private static final String TAG = "FANGUARD";
     /** 补丁器版本：patch.js / 词典 一变就改这里，让旧缓存作废（页面版本号不变时也能重打补丁）。 */
-    private static final String PATCH_VER = "p82-1100";
+    private static final String PATCH_VER = "p83-1100";
     /** 壳子协议版本（p82-shell 起）：2 = patch.js / guide.js / patch-ext.js / patch-rules.json 都可云端下发，
      *  并与云端 latest.json 的 minShell 握手；云端要求更高时只提示去 GitHub 下新版 APK。 */
     private static final int SHELL_API = 2;
@@ -131,6 +134,10 @@ public class MainActivity extends Activity {
     private String notesVer = null;
     /** 本次启动下到的新词典版本；重打成功后由 Site.save() 写进 packInfo。 */
     private volatile String pendingPack = null;
+    /** 对局结束自动保存回放（p83-replay）：用户自选的 SAF 目录（持久授权），下面建 缓存文件/LOG 与 /回放 */
+    private Uri replayTreeUri = null;
+    private String replayLogDirId = null;
+    private String replayOutDirId = null;
     /** latest.json 原文，downloadPack() 从里面取文件名和 sha256。 */
     private volatile String packMetaJson = null;
     /** 页面用了 ??= / structuredClone / Object.hasOwn，需要 Chromium 85/98/93+。
@@ -167,6 +174,7 @@ public class MainActivity extends Activity {
         patchJsVerFile = new File(extDir, "patchjsver.txt");
         guideFile = new File(extDir, "guide.js");
         guideVerFile = new File(extDir, "guidever.txt");
+        loadReplayFolder();
 
         buildWebView();
         setContentView(web);
@@ -1219,6 +1227,193 @@ public class MainActivity extends Activity {
         }
     }
 
+    /* ---------------- 对局结束自动保存回放（p83-replay） ----------------
+     * 网页把导出的回放 blob 以 base64 交给 saveReplay()，这里写进用户自选目录（SAF 持久授权）下的
+     * 「FANGUARD汉化版 缓存文件/回放」；页面日志写进同级「LOG」文件夹（一天一个文件）。 */
+
+    private void loadReplayFolder() {
+        try {
+            String s = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getString("replay_tree", "");
+            if (s != null && s.length() > 0) replayTreeUri = Uri.parse(s);
+        } catch (Throwable ignored) { }
+    }
+
+    private String docChildId(Uri tree, String parentId, String name) {
+        Cursor c = null;
+        try {
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+            c = getContentResolver().query(children,
+                    new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null, null, null);
+            if (c != null) {
+                while (c.moveToNext()) {
+                    if (name != null && name.equals(c.getString(1))) return c.getString(0);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) { try { c.close(); } catch (Throwable ignored2) { } }
+        }
+        return null;
+    }
+
+    /** 在 parentId 下找名为 name 的子目录，没有就用 createDocument 建一个。 */
+    private String findOrCreateDir(Uri tree, String parentId, String name) {
+        try {
+            String have = docChildId(tree, parentId, name);
+            if (have != null) return have;
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, parentId);
+            Uri made = DocumentsContract.createDocument(getContentResolver(), parent,
+                    DocumentsContract.Document.MIME_TYPE_DIR, name);
+            return made == null ? null : DocumentsContract.getDocumentId(made);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 确保 <所选目录>/FANGUARD汉化版 缓存文件/{LOG,回放} 两目录存在。 */
+    private boolean ensureReplayDirs() {
+        if (replayTreeUri == null) loadReplayFolder();
+        if (replayTreeUri == null) return false;
+        try {
+            if (replayLogDirId != null && replayOutDirId != null) return true;
+            String treeId = DocumentsContract.getTreeDocumentId(replayTreeUri);
+            String cacheId = findOrCreateDir(replayTreeUri, treeId, "FANGUARD汉化版 缓存文件");
+            if (cacheId == null) return false;
+            replayLogDirId = findOrCreateDir(replayTreeUri, cacheId, "LOG");
+            replayOutDirId = findOrCreateDir(replayTreeUri, cacheId, "回放");
+            return replayLogDirId != null && replayOutDirId != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /* JSON 字符串转义（供 evalJavascript 回调 / JS 桥接返回值使用） */
+    private static String jsonQuote(String s) {
+        if (s == null) return "\"\"";
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    private void replayFolderResult(final boolean ok, final String msg) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (web == null) return;
+                try {
+                    web.evaluateJavascript("window.__fgReplayFolderResult && window.__fgReplayFolderResult("
+                            + (ok ? "true" : "false") + "," + jsonQuote(msg == null ? "" : msg) + ");", null);
+                } catch (Throwable ignored) { }
+            }
+        });
+    }
+
+    private void replaySavedResult(final boolean ok, final String msg) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (web == null) return;
+                try {
+                    web.evaluateJavascript("window.__fgReplaySaved && window.__fgReplaySaved("
+                            + (ok ? "true" : "false") + "," + jsonQuote(msg == null ? "" : msg) + ");", null);
+                } catch (Throwable ignored) { }
+            }
+        });
+    }
+
+    private void doChooseReplayFolder() {
+        try {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(it, REQ_FOLDER);
+        } catch (Throwable t) {
+            replayFolderResult(false, "无法打开文件夹选择器：" + t.getMessage());
+        }
+    }
+
+    private void doSaveReplay(final String name, final String b64) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String err = null;
+                String saved = null;
+                try {
+                    if (!ensureReplayDirs()) throw new IllegalStateException("还没有选择回放保存文件夹");
+                    byte[] bytes = Base64.decode(b64 == null ? "" : b64, Base64.DEFAULT);
+                    if (bytes == null || bytes.length == 0) throw new IllegalStateException("回放数据为空");
+                    String safe = sanitizeFileName(name);
+                    String mime = safe.endsWith(".gz") ? "application/gzip" : "application/json";
+                    if (docChildId(replayTreeUri, replayOutDirId, safe) != null) {
+                        String stem = safe, ext = "";
+                        int dot = safe.lastIndexOf('.');
+                        if (dot > 0) { stem = safe.substring(0, dot); ext = safe.substring(dot); }
+                        safe = stem + "_" + (System.currentTimeMillis() % 100000) + ext;
+                    }
+                    Uri parent = DocumentsContract.buildDocumentUriUsingTree(replayTreeUri, replayOutDirId);
+                    Uri made = DocumentsContract.createDocument(getContentResolver(), parent, mime, safe);
+                    if (made == null) throw new IllegalStateException("创建回放文件失败");
+                    java.io.OutputStream os = getContentResolver().openOutputStream(made, "w");
+                    if (os == null) throw new IllegalStateException("写入回放文件失败");
+                    try {
+                        os.write(bytes);
+                        os.flush();
+                    } finally {
+                        try { os.close(); } catch (Throwable ignored) { }
+                    }
+                    saved = safe;
+                } catch (Throwable t) {
+                    err = t.getMessage() == null ? ("" + t) : t.getMessage();
+                }
+                if (err == null) replaySavedResult(true, saved);
+                else replaySavedResult(false, err);
+            }
+        }).start();
+    }
+
+    private void doAppendReplayLog(String text) {
+        try {
+            if (text == null) return;
+            if (!ensureReplayDirs()) return;
+            String day = new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US).format(new java.util.Date());
+            String fn = "fanguard_" + day + ".log";
+            Uri docUri;
+            String docId = docChildId(replayTreeUri, replayLogDirId, fn);
+            if (docId == null) {
+                Uri parent = DocumentsContract.buildDocumentUriUsingTree(replayTreeUri, replayLogDirId);
+                docUri = DocumentsContract.createDocument(getContentResolver(), parent, "text/plain", fn);
+            } else {
+                docUri = DocumentsContract.buildDocumentUriUsingTree(replayTreeUri, docId);
+            }
+            if (docUri == null) return;
+            java.io.OutputStream os = getContentResolver().openOutputStream(docUri, "wa");
+            if (os == null) return;
+            try {
+                String line = text.length() > 4000 ? text.substring(0, 4000) : text;
+                os.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            } finally {
+                try { os.close(); } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) { }
+    }
+
     private void toast(String msg) {
         tip(msg);
     }
@@ -1627,10 +1822,60 @@ public class MainActivity extends Activity {
                 }
             });
         }
+
+        /* p83-replay：对局结束自动保存回放。回放写进自选目录的「FANGUARD汉化版 缓存文件/回放」，
+           页面日志写进同级「LOG」。 */
+        @JavascriptInterface
+        public String getReplayFolderState() {
+            try {
+                if (ensureReplayDirs()) {
+                    return "{\"ok\":true,\"label\":" + jsonQuote("FANGUARD汉化版 缓存文件") + "}";
+                }
+            } catch (Throwable ignored) { }
+            return "{\"ok\":false}";
+        }
+
+        @JavascriptInterface
+        public void chooseReplayFolder() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() { doChooseReplayFolder(); }
+            });
+        }
+
+        @JavascriptInterface
+        public void saveReplay(final String name, final String base64Data) {
+            doSaveReplay(name, base64Data);
+        }
+
+        @JavascriptInterface
+        public void appendLog(final String text) {
+            doAppendReplayLog(text);
+        }
     }
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
+        if (req == REQ_FOLDER) {
+            try {
+                if (res == RESULT_OK && data != null && data.getData() != null) {
+                    Uri tree = data.getData();
+                    int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    try { getContentResolver().takePersistableUriPermission(tree, flags); } catch (Throwable ignored) { }
+                    replayTreeUri = tree;
+                    replayLogDirId = null;
+                    replayOutDirId = null;
+                    getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit().putString("replay_tree", tree.toString()).apply();
+                    final boolean ok = ensureReplayDirs();
+                    replayFolderResult(ok, ok ? "FANGUARD汉化版 缓存文件" : "没建成文件夹，请换一个位置再选");
+                } else {
+                    replayFolderResult(false, "已取消");
+                }
+            } catch (Throwable t) {
+                replayFolderResult(false, t.getMessage() == null ? "选择文件夹失败" : t.getMessage());
+            }
+            return;
+        }
         if (req == REQ_IMPORT) {
             Uri pick = null;
             if (res == RESULT_OK && data != null) {

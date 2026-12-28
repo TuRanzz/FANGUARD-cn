@@ -902,7 +902,7 @@ NET_JS = r""";(function(){
     if (!s.turn) s.turn = { urls: '', user: '', pass: '' };
     s.exp = !!s.exp;
     s.netOn = !!s.netOn;
-    s.trig = !!s.trig;
+    s.replayOn = !!s.replayOn;
     return s;
   }
   function active(s) { return !!(s.exp && s.netOn); }
@@ -952,7 +952,7 @@ NET_JS = r""";(function(){
   }
 
   /* ---------- 面板元素 ---------- */
-  var panelEl = null, bodyEl = null, hintEl = null, orientBox = null;
+  var panelEl = null, bodyEl = null, hintEl = null, orientBox = null, replayCb = null, replayHint = null;
 
   function hintText(s) {
     if (s.mode === 'orig') return '保持官方设置：不额外加任何服务器，行为与官方一致。';
@@ -973,6 +973,8 @@ NET_JS = r""";(function(){
     var fold = document.getElementById('netPanel');
     if (fold) fold.style.display = s.exp ? 'flex' : 'none';
     if (bodyEl) bodyEl.style.display = active(s) ? 'flex' : 'none';
+    if (replayCb) replayCb.checked = s.replayOn;
+    updateReplayHint();
   }
 
   function checkRow(text) {
@@ -1016,6 +1018,53 @@ NET_JS = r""";(function(){
     orientBox.appendChild(l);
   }
 
+  /* ---------- 对局结束自动保存回放 ---------- */
+  function replayFolderInfo() {
+    try {
+      if (window.FanguardSaver && window.FanguardSaver.getReplayFolderState) {
+        var raw = window.FanguardSaver.getReplayFolderState();
+        var j = JSON.parse(raw || '{}');
+        return j && typeof j === 'object' ? j : {};
+      }
+    } catch (e) {}
+    return null;
+  }
+  function updateReplayHint() {
+    if (!replayHint) return;
+    var bridge = !!(window.FanguardSaver && window.FanguardSaver.saveReplay);
+    if (bridge) {
+      var j = replayFolderInfo();
+      replayHint.textContent = (j && j.ok)
+        ? '对局结束自动存进：' + (j.label || 'FANGUARD汉化版 缓存文件') + '\\回放（日志在 \\LOG）'
+        : '打开时选一次文件夹就行；之后每次自动存到所选位置下的「FANGUARD汉化版 缓存文件」。';
+    } else {
+      replayHint.textContent = '对局结束自动存到：工具\\自保存的对局回放';
+    }
+  }
+  function onReplayToggle() {
+    var st = state();
+    st.replayOn = !!(replayCb && replayCb.checked);
+    save(st);
+    if (st.replayOn && window.FanguardSaver && window.FanguardSaver.chooseReplayFolder) {
+      var j = replayFolderInfo();
+      if (!j || !j.ok) {
+        window.__fgReplayFolderResult = function(ok, msg) {
+          try {
+            var s2 = state();
+            if (!ok) s2.replayOn = false;
+            save(s2);
+            refresh();
+            if (ok && window.__fgReplayToast) {
+              window.__fgReplayToast(true, '回放将自动保存到 ' + (msg || 'FANGUARD汉化版 缓存文件') + '\\回放');
+            }
+          } catch (e) {}
+        };
+        try { window.FanguardSaver.chooseReplayFolder(); } catch (e) {}
+      }
+    }
+    refresh();
+  }
+
   function mount() {
     var host = document.querySelector('.header-tools');
     var gear = document.querySelector('details.settings');
@@ -1055,18 +1104,19 @@ NET_JS = r""";(function(){
     orientBox.style.cssText = 'display:flex;flex-direction:column;gap:6px;';
     panelEl.appendChild(orientBox);
 
-    /* p39-import：手动导入官方页面。只有 App 里注入了 FanguardNet，电脑版不出这一行 */
-    if (window.FanguardNet && window.FanguardNet.importPage) {
-      var impBtn = document.createElement('button');
-      impBtn.id = 'fgImportBtn';
-      impBtn.type = 'button';
-      impBtn.textContent = '导入页面文件（.html / .gz / .zip）';
-      impBtn.style.cssText = 'font-size:12px;padding:6px 8px;border-radius:6px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:inherit;text-align:left;';
-      impBtn.addEventListener('click', function() {
-        try { window.FanguardNet.importPage(); } catch (e) { alert('这台设备不支持导入：' + e); }
-      });
-      panelEl.appendChild(impBtn);
-    }
+    var rep = checkRow('对局结束自动保存回放');
+    rep.el.id = 'fgReplayBox';
+    rep.cb.id = 'fgReplayOn';
+    rep.cb.checked = s.replayOn;
+    panelEl.appendChild(rep.el);
+
+    replayHint = document.createElement('div');
+    replayHint.id = 'fgReplayHint';
+    replayHint.style.cssText = 'font-size:12px;opacity:.75;line-height:1.5;text-align:left;padding:0 0 4px 0;word-break:break-all;';
+    panelEl.appendChild(replayHint);
+
+    rep.cb.addEventListener('change', onReplayToggle);
+    replayCb = rep.cb;
 
     var exp = checkRow('实验功能（测试项）');
     exp.el.id = 'netExpBox';
@@ -1082,12 +1132,6 @@ NET_JS = r""";(function(){
     en.cb.id = 'netEnable';
     en.cb.checked = s.netOn;
     fold.appendChild(en.el);
-
-    var trig = checkRow('已知触发计数器（测试项）');
-    trig.el.id = 'fgTrigBox';
-    trig.cb.id = 'fgTrigOn';
-    trig.cb.checked = s.trig;
-    fold.appendChild(trig.el);
 
     bodyEl = document.createElement('div');
     bodyEl.id = 'netBody';
@@ -1150,12 +1194,6 @@ NET_JS = r""";(function(){
       save(st);
       refresh();
     });
-    trig.cb.addEventListener('change', function() {
-      var st = state();
-      st.trig = trig.cb.checked;
-      save(st);
-      refresh();
-    });
     sel.addEventListener('change', function() {
       var st = state();
       st.mode = sel.value;
@@ -1194,6 +1232,198 @@ NET_JS = r""";(function(){
   }
   setTimeout(boot, 0);
   } catch (e) { try { console.warn('[fg-tools]', e); } catch (_) {} }
+})();
+
+;(function(){
+  try {
+  /* 对局结束自动保存回放：开关在「汉化版工具」里；不改游戏逻辑，只在结束时替你点一次「导出回放」，
+     截住它生成的 blob 再交给电脑版本地服务 / 手机版 FanguardSaver 落盘。 */
+  var KEY = 'fanguard-net-v1';
+  var origCreate = URL.createObjectURL;
+  var origRevoke = URL.revokeObjectURL;
+  var origClick = HTMLAnchorElement.prototype.click;
+  var blobByUrl = {};
+  var cap = { pending: false, started: 0, waitTimer: 0 };
+  var lastKey = '';
+  var toastEl = null;
+
+  function pageLog(line) {
+    try {
+      if (window.FanguardSaver && window.FanguardSaver.appendLog) {
+        window.FanguardSaver.appendLog(String(line).slice(0, 2000));
+      }
+    } catch (e) {}
+  }
+  function enabled() {
+    try {
+      var s = JSON.parse(localStorage.getItem(KEY) || '{}');
+      return !!(s && s.replayOn);
+    } catch (e) { return false; }
+  }
+  function fgNote(ok, msg) {
+    try { console.log('[fg-replay] ' + (ok ? 'OK' : 'FAIL') + ' ' + msg); } catch (e) {}
+    try { pageLog('[replay] ' + (ok ? 'OK' : 'FAIL') + ' ' + msg); } catch (e) {}
+    try {
+      if (!toastEl) {
+        toastEl = document.createElement('div');
+        toastEl.id = 'fgReplayToast';
+        toastEl.style.cssText = 'position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:99999;background:rgba(20,26,38,.92);color:#e8eef7;font-size:13px;padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.16);pointer-events:none;transition:opacity .4s;max-width:80vw;text-align:center;';
+        (document.body || document.documentElement).appendChild(toastEl);
+      }
+      toastEl.textContent = msg;
+      toastEl.style.opacity = '1';
+      if (toastEl.__t) clearTimeout(toastEl.__t);
+      toastEl.__t = setTimeout(function() { toastEl.style.opacity = '0'; }, 2600);
+    } catch (e) {}
+  }
+  window.__fgReplayToast = fgNote;
+
+  /* 控制台警告/错误也写进手机端 LOG 文件夹（只记运行信息，不记账号卡组） */
+  try {
+    var ce = console.error, cw = console.warn;
+    console.error = function() {
+      try { pageLog('[error] ' + Array.prototype.join.call(arguments, ' ')); } catch (e) {}
+      return ce.apply(console, arguments);
+    };
+    console.warn = function() {
+      try { pageLog('[warn] ' + Array.prototype.join.call(arguments, ' ')); } catch (e) {}
+      return cw.apply(console, arguments);
+    };
+    window.addEventListener('error', function(ev) {
+      try { pageLog('[error] ' + (ev.message || '') + ' @' + (ev.filename || '') + ':' + (ev.lineno || 0)); } catch (e) {}
+    });
+    window.addEventListener('unhandledrejection', function(ev) {
+      try {
+        var r = ev.reason;
+        pageLog('[reject] ' + (r && (r.stack || r.message) ? (r.stack || r.message) : r));
+      } catch (e) {}
+    });
+  } catch (e) {}
+
+  /* blob URL 映射：导出时 download() 新建 blob URL 再建 <a download> 点击 */
+  URL.createObjectURL = function(b) {
+    var u = origCreate.call(URL, b);
+    try { if (b && typeof b === 'object' && typeof b.size === 'number') blobByUrl[u] = b; } catch (e) {}
+    return u;
+  };
+  URL.revokeObjectURL = function(u) {
+    try { delete blobByUrl[u]; } catch (e) {}
+    return origRevoke.call(URL, u);
+  };
+
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+  function buildName(orig) {
+    var d = new Date();
+    var ts = d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '_' + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
+    var gz = /\.gz$/i.test(orig || '');
+    var code = '';
+    try {
+      var r = JSON.parse(sessionStorage.getItem('vg-room') || 'null');
+      if (r && r.code) code = '_' + String(r.code).replace(/[^A-Za-z0-9_-]/g, '');
+    } catch (e) {}
+    return '回放_' + ts + code + (gz ? '.json.gz' : '.json');
+  }
+  function bytesToB64(bytes) {
+    var s = '';
+    var CH = 0x8000;
+    for (var i = 0; i < bytes.length; i += CH) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + CH)));
+    }
+    return btoa(s);
+  }
+  function fallbackDownload(blob, origName) {
+    try {
+      var u = origCreate.call(URL, blob);
+      var a = document.createElement('a');
+      a.href = u;
+      a.download = origName || 'fight-replay.json.gz';
+      origClick.call(a);
+      setTimeout(function() { try { origRevoke.call(URL, u); } catch (e) {} }, 10000);
+    } catch (e) { fgNote(false, '回放保存失败：' + (e.message || e)); }
+  }
+  function saveBlob(blob, origName) {
+    var name = buildName(origName);
+    try {
+      if (window.FanguardSaver && window.FanguardSaver.saveReplay) {
+        blob.arrayBuffer().then(function(ab) {
+          var b64 = bytesToB64(new Uint8Array(ab));
+          window.FanguardSaver.saveReplay(name, b64);
+        }, function() {
+          fgNote(false, '读不回放数据，改用浏览器下载');
+          fallbackDownload(blob, origName);
+        });
+      } else {
+        fetch('/__replay_save?name=' + encodeURIComponent(name), { method: 'POST', body: blob })
+          .then(function(r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          })
+          .then(function(j) {
+            if (j && j.ok) fgNote(true, '回放已自动保存：' + name);
+            else { fgNote(false, '回放保存失败，改用浏览器下载'); fallbackDownload(blob, origName); }
+          })
+          .catch(function() { fgNote(false, '回放保存失败，改用浏览器下载'); fallbackDownload(blob, origName); });
+      }
+    } catch (e) {
+      fgNote(false, '回放保存异常：' + (e.message || e));
+      fallbackDownload(blob, origName);
+    }
+  }
+  window.__fgReplaySaved = function(ok, msg) {
+    if (ok) fgNote(true, '回放已自动保存：' + (msg || ''));
+    else fgNote(false, '回放自动保存失败：' + (msg || ''));
+  };
+
+  /* 拦截 <a download> 的点击（导出回放时 download() 会 a.click()） */
+  HTMLAnchorElement.prototype.click = function() {
+    try {
+      if (cap.pending) {
+        var dl = this.getAttribute ? this.getAttribute('download') : '';
+        var href = this.href || '';
+        if (dl && /^blob:/.test(href) && blobByUrl[href]) {
+          var blob = blobByUrl[href];
+          cap.pending = false;
+          if (cap.waitTimer) { clearTimeout(cap.waitTimer); cap.waitTimer = 0; }
+          saveBlob(blob, dl);
+          return;
+        }
+      }
+    } catch (e) {}
+    return origClick.apply(this, arguments);
+  };
+
+  function autoSave() {
+    cap.pending = true;
+    cap.started = Date.now();
+    var btn = document.getElementById('exportReplay');
+    if (!btn) { cap.pending = false; fgNote(false, '没找到保存回放入口'); return; }
+    try { btn.click(); } catch (e) { cap.pending = false; fgNote(false, '触发保存失败：' + (e.message || e)); return; }
+    if (cap.waitTimer) clearTimeout(cap.waitTimer);
+    cap.waitTimer = setTimeout(function() {
+      cap.waitTimer = 0;
+      if (cap.pending) {
+        cap.pending = false;
+        fgNote(false, '自动保存回放失败：取不到回放（可能房主已离开）');
+      }
+    }, 12000);
+  }
+
+  function tick() {
+    if (!enabled()) { lastKey = ''; return; }
+    var ph = document.getElementById('phase');
+    if (!ph) return;
+    var txt = ph.textContent || '';
+    if (!/(获胜|勝利|승리|wins?)/i.test(txt)) { lastKey = ''; return; }
+    var r = null;
+    try { r = JSON.parse(sessionStorage.getItem('vg-room') || 'null'); } catch (e) {}
+    if (!r || !r.peer) return;   /* 只处理联机对局 */
+    var key = String(r.code || '') + '|' + txt;
+    if (lastKey === key) return;
+    lastKey = key;
+    setTimeout(autoSave, 300);
+  }
+  setTimeout(function() { tick(); setInterval(tick, 500); }, 1000);
+  } catch (e) { try { console.warn('[fg-replay]', e); } catch (_) {} }
 })();
 """
 # <<< NET_UI
