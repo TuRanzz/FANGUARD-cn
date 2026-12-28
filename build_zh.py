@@ -684,6 +684,165 @@ def _js_array_text(s, start):
     raise SystemExit('unterminated array literal')
 
 
+def _js_literal(s, i):
+    """纯 Python 解析 JS 字面量（字符串/反引号模板字符串/数组/对象/数字），不依赖 node。"""
+    n = len(s)
+
+    def skip(i):
+        while i < n and s[i] in ' \t\r\n':
+            i += 1
+        return i
+
+    def err(i, msg):
+        raise SystemExit('JS literal: %s at %d (%r)' % (msg, i, s[i:i + 40]))
+
+    def parse_escape(i):
+        # s[i] == '\\'，返回 (字符, 新位置)
+        i += 1
+        if i >= n:
+            err(i, 'unterminated escape')
+        e = s[i]
+        i += 1
+        if e == 'n':
+            return '\n', i
+        if e == 'r':
+            return '\r', i
+        if e == 't':
+            return '\t', i
+        if e == 'b':
+            return '\b', i
+        if e == 'f':
+            return '\f', i
+        if e == 'v':
+            return '\v', i
+        if e == '0':
+            return '\0', i
+        if e == 'x':
+            return chr(int(s[i:i + 2], 16)), i + 2
+        if e == 'u':
+            if s[i:i + 1] == '{':
+                j = s.find('}', i)
+                if j < 0:
+                    err(i, 'bad \\u{}')
+                return chr(int(s[i + 1:j], 16)), j + 1
+            return chr(int(s[i:i + 4], 16)), i + 4
+        if e == '\r':
+            if s[i:i + 1] == '\n':
+                i += 1
+            return '', i
+        if e == '\n':
+            return '', i
+        return e, i
+
+    def parse_str(i):
+        q = s[i]
+        i += 1
+        out = []
+        while i < n:
+            c = s[i]
+            if c == q:
+                return ''.join(out), i + 1
+            if c == '\\':
+                ch, i = parse_escape(i)
+                out.append(ch)
+                continue
+            out.append(c)
+            i += 1
+        err(i, 'unterminated string')
+
+    def parse_template(i):
+        i += 1
+        out = []
+        while i < n:
+            c = s[i]
+            if c == '`':
+                return ''.join(out), i + 1
+            if c == '\\':
+                ch, i = parse_escape(i)
+                out.append(ch)
+                continue
+            if c == '$' and s[i + 1:i + 2] == '{':
+                err(i, 'template interpolation not supported')
+            out.append(c)
+            i += 1
+        err(i, 'unterminated template')
+
+    def parse_value(i):
+        i = skip(i)
+        if i >= n:
+            err(i, 'unexpected end')
+        c = s[i]
+        if c == '"' or c == "'":
+            return parse_str(i)
+        if c == '`':
+            return parse_template(i)
+        if c == '[':
+            arr = []
+            i = skip(i + 1)
+            if i < n and s[i] == ']':
+                return arr, i + 1
+            while True:
+                v, i = parse_value(i)
+                arr.append(v)
+                i = skip(i)
+                if i >= n:
+                    err(i, 'unterminated array')
+                if s[i] == ',':
+                    i = skip(i + 1)
+                    if i < n and s[i] == ']':
+                        return arr, i + 1
+                    continue
+                if s[i] == ']':
+                    return arr, i + 1
+                err(i, 'expected , or ]')
+        if c == '{':
+            obj = {}
+            i = skip(i + 1)
+            if i < n and s[i] == '}':
+                return obj, i + 1
+            while True:
+                i = skip(i)
+                if s[i] in '"\'`':
+                    k, i = (parse_template(i) if s[i] == '`' else parse_str(i))
+                else:
+                    j = i
+                    while j < n and (s[j].isalnum() or s[j] in '_$'):
+                        j += 1
+                    if j == i:
+                        err(i, 'bad object key')
+                    k, i = s[i:j], j
+                i = skip(i)
+                if s[i:i + 1] != ':':
+                    err(i, 'expected :')
+                v, i = parse_value(i + 1)
+                obj[k] = v
+                i = skip(i)
+                if i < n and s[i] == ',':
+                    i = skip(i + 1)
+                    if i < n and s[i] == '}':
+                        return obj, i + 1
+                    continue
+                if i < n and s[i] == '}':
+                    return obj, i + 1
+                err(i, 'expected , or }')
+        if c == '-' or c.isdigit():
+            j = i
+            if s[j] == '-':
+                j += 1
+            while j < n and (s[j].isdigit() or s[j] in '.eE+-'):
+                if s[j] in '+-' and s[j - 1] not in 'eE':
+                    break
+                j += 1
+            t = s[i:j]
+            return (float(t) if any(x in t for x in '.eE') else int(t)), j
+        for kw, val in (('true', True), ('false', False), ('null', None), ('undefined', None)):
+            if s.startswith(kw, i) and not (i + len(kw) < n and (s[i + len(kw)].isalnum() or s[i + len(kw)] in '_$')):
+                return val, i + len(kw)
+        err(i, 'unexpected char')
+
+    return parse_value(i)
+
+
 def patch_text_table(s, zh_ui, zh_extra=None):
     i = s.find('TEXT2=[')
     if i < 0:
@@ -693,20 +852,8 @@ def patch_text_table(s, zh_ui, zh_extra=None):
         arr, end = json.JSONDecoder().raw_decode(s[start:])
         span_end = start + end
     except Exception:
-        arr_txt = _js_array_text(s, start)
-        span_end = start + len(arr_txt)
-        tmp = os.path.join(HERE, '_t2_tmp.js')
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write('const a=' + arr_txt + ';process.stdout.write(JSON.stringify(a));')
-        import subprocess
-        out = subprocess.run(['node', tmp], capture_output=True)
-        if out.returncode != 0:
-            raise SystemExit('node parse TEXT2 failed: ' + out.stderr.decode('utf-8', 'replace')[:300])
-        arr = json.loads(out.stdout.decode('utf-8'))
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        # 官方 TEXT2 里混有反引号模板字符串等非 JSON 写法：纯 Python 解析，不依赖 node
+        arr, span_end = _js_literal(s, start)   # 返回的是绝对下标
     out_rows, missing = [], 0
     for row in arr:
         ko, en, ja = row[0], row[1], row[2]
