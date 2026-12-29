@@ -605,7 +605,7 @@ def repack_zip():
     app = os.path.join(dst, '工具')
     os.makedirs(app, exist_ok=True)
     for name in ('index.html', 'serve.ps1', 'boot.ps1', 'watch.ps1', 'import_decks.ps1',
-                 '检查更新.cmd', '导入卡组.cmd', '新卡检测.cmd', '新卡检测.py', '制作原理.txt', 'repair_page.ps1',
+                 '检查更新.cmd', '导入卡组.cmd', '制作原理.txt', 'repair_page.ps1',
                  'patch-rules.json'):
         src = os.path.join(PACK_APP, name)
         if os.path.exists(src):
