@@ -69,7 +69,7 @@ public class MainActivity extends Activity {
     private static final String HOST = "fanguard-d.pages.dev";
     private static final String TAG = "FANGUARD";
     /** 补丁器版本：patch.js / 词典 一变就改这里，让旧缓存作废（页面版本号不变时也能重打补丁）。 */
-    private static final String PATCH_VER = "p84-1100";
+    private static final String PATCH_VER = "p85-1100";
     /** 壳子协议版本（p82-shell 起）：2 = patch.js / guide.js / patch-ext.js / patch-rules.json 都可云端下发，
      *  并与云端 latest.json 的 minShell 握手；云端要求更高时只提示去 GitHub 下新版 APK。 */
     private static final int SHELL_API = 2;

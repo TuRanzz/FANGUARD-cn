@@ -1500,7 +1500,9 @@ NET_JS = r""";(function(){
           fallbackDownload(blob, origName);
         });
       } else {
-        fetch('/__replay_save?name=' + encodeURIComponent(name), { method: 'POST', body: blob })
+        // 页面带 <base href="https://fanguard-d.pages.dev/">，相对地址 /__replay_save 会被解析到线上站；
+        // 必须用 location.origin 拼绝对地址，才打得到电脑版本地服务（否则 POST 404 → 回退浏览器下载）。
+        fetch(location.origin + '/__replay_save?name=' + encodeURIComponent(name), { method: 'POST', body: blob })
           .then(function(r) {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return r.json();
