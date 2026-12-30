@@ -496,6 +496,25 @@ def sync_updater(data_root=None):
             s = os.path.join(src, name)
             if os.path.exists(s):
                 shutil.copy2(s, os.path.join(target, name))
+        # 分发包要带上当前汉化包状态：以前这一格从不同步，包里一直残留很久以前的
+        # .cdn_state.json（p77-1097 / 1.0.97），看包像是「底包还是旧版汉化包」。
+        try:
+            st_txt = ''
+            if os.path.exists(SRC):
+                st_txt = open(SRC, encoding='utf-8', errors='replace').read()
+            state = {
+                'patchVer': local_patch_tag(),
+                'gameVersion': page_version(st_txt) if st_txt else '?',
+                'gameBuild': page_build_id(st_txt) or '',
+                'dictionary': {'names': len(load_json('zh_names.json')),
+                               'texts': len(load_json('zh_text.json'))},
+                'source': 'bundled',
+                'appliedAt': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            }
+            with open(os.path.join(target, '.cdn_state.json'), 'w', encoding='utf-8') as f:
+                json.dump(state, f, ensure_ascii=False, indent=1)
+        except Exception as e:
+            print(f'  ! 写入分发包状态文件失败（{e}）')
         # 别把编译缓存留在包里
         pyc = os.path.join(target, '__pycache__')
         if os.path.isdir(pyc):
