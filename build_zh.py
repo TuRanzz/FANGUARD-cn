@@ -401,6 +401,8 @@ def patch_misc_ui(s):
         ("'GRADE '+g", "'等级 '+g", 'grade-3'),
         ('"GRADE "+g', '"等级"+g', 'grade-4'),
         ('<span class="eyebrow">FIGHT LOG</span>', '<span class="eyebrow">对战记录</span>', 'fight-log'),
+        # My Page 存储用量：页面直接写在模板字符串里，不走 TEXT2
+        ('<span>사용량: <strong', '<span>使用量：<strong', 'storage-usage'),
         # 〔スキル〕 names: with Chinese card text there is no Japanese pattern left; never matchAll(undefined)
         ('matchAll(SKILL[lang])', 'matchAll(SKILL[lang]||SKILL.en)', 'skill-lang'),
     ):
@@ -2099,6 +2101,7 @@ def patch_misc_ui(s):
         ("'GRADE '+g", "'等级 '+g"),
         ('<span class="eyebrow">FIGHT LOG</span>', '<span class="eyebrow">对战记录</span>'),
         ('matchAll(SKILL[lang])', 'matchAll(SKILL[lang]||SKILL.en)'),
+        ('<span>사용량: <strong', '<span>使用量：<strong'),
     ]
     for a, b in pairs:
         s = _rep_opt(s, a, b, a[:24])

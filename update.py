@@ -56,16 +56,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 _UP = os.path.dirname(ROOT)
 PAGE_ONLY = os.path.basename(_UP) == 'tools'
 GAME_ROOT = os.path.dirname(_UP) if PAGE_ONLY else ROOT
-ORIGIN = 'https://fanguard-d.pages.dev'
-# 第二个页面源：自建 nginx 上的 index.html.gz（约 4 MB，国内直连）。
-# 官方页在 Cloudflare，校园网能慢到 2 KB/s；先试镜像，构建号对不上就回退官方站。
-MIRROR_BASE = os.environ.get('FG_MIRROR')
-if MIRROR_BASE is None:
-    MIRROR_BASE = ','.join([
-        'http://36.212.5.197:8888/page/',
-        'http://36.212.5.197:9000/page/',
-    ])
-MIRROR_SITES = [x.strip() for x in (MIRROR_BASE or str()).split(',') if x.strip()]
+ORIGIN = 'https://fanguard-d.pages.dev'  # 页面唯一来源：官方站（自建镜像已下线）
 SRC = os.path.join(ROOT, 'index.html')           # 上游页面（补丁输入）
 RAW_CACHE = os.path.join(ROOT, 'index.raw.html')  # 官方原始页缓存（只更新词典时不必重新下载）
 RAW_CACHE_GZ = RAW_CACHE + '.gz'  # 随包分发的压缩版缓存
@@ -130,47 +121,6 @@ def fetch(url, timeout=180, tries=3):
     raise last
 
 
-def fetch_page_mirror(want_build):
-    # 从自建镜像取官方页（gz，约 4 MB）。构建号与官方一致才用。
-    # 成功返回 bytes（解压后的 HTML），任何不对都返回 None，让调用方回退官方站。
-    if not want_build or not MIRROR_SITES:
-        return None
-    stamp = '?t=%d' % int(time.time())
-    for base in MIRROR_SITES:
-        got = _mirror_try(base, want_build, stamp)
-        if got is not None:
-            return got
-    return None
-
-
-def _mirror_try(base, want_build, stamp):
-    try:
-        meta = json.loads(fetch(base + 'meta.json' + stamp, timeout=5, tries=1).decode('utf-8'))
-    except Exception as e:
-        print(f'  镜像暂不可用（{str(e)[:80]}），走官方站')
-        return None
-    if (meta.get('build') or '') != want_build:
-        print(f"  镜像还是 {meta.get('build') or '?'}，官方已到 {want_build}，走官方站")
-        return None
-    try:
-        import gzip
-        t0 = time.time()
-        raw = fetch(base + 'index.html.gz' + stamp, timeout=300, tries=2)
-        want_sha = (meta.get('gzSha256') or '').lower()
-        if want_sha and hashlib.sha256(raw).hexdigest() != want_sha:
-            print('  ! 镜像校验失败，走官方站')
-            return None
-        data = gzip.decompress(raw)
-        want_len = int(meta.get('rawBytes') or 0)
-        if want_len and len(data) != want_len:
-            print('  ! 镜像长度不符，走官方站')
-            return None
-        print('  镜像下载成功：%.1f MB / %.1f 秒' % (len(data) / 1048576.0, time.time() - t0))
-        return data
-    except Exception as e:
-        print(f'  镜像下载失败（{str(e)[:80]}），走官方站')
-        return None
-
 CDN_BASE = 'https://fanguard-cn-1317896332.cos.ap-guangzhou.myqcloud.com/cn/'
 DICT_FILES = ('zh_names.json', 'zh_text.json', 'zh_ui.json', 'zh_extra.json',
               'zh_ko_fallback.json', 'zh_labels.json')
@@ -185,6 +135,30 @@ def cdn_meta():
     except Exception as e:
         print(f'  CDN 清单不可用（{e}）')
     return None
+
+def patch_key(patch_ver):
+    """'p87-1100' -> (87, 1100)。解析不了返回 None。"""
+    m = re.match(r'\s*p(\d+)(?:-(\d+))?', str(patch_ver or ''), re.I)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
+def patch_cmp(a, b):
+    """比较两个补丁版本：a 比 b 新返回 1，旧返回 -1，相同返回 0；解析不了返回 None。"""
+    ka, kb = patch_key(a), patch_key(b)
+    if ka is None or kb is None:
+        return None
+    return (ka > kb) - (ka < kb)
+
+
+def cloud_pack_older(meta, local_patch):
+    """云端汉化包比本机旧就返回 True（本机是本地测试/新版，绝不能被云端降级覆盖）。"""
+    if not meta or not local_patch:
+        return False
+    c = patch_cmp((meta or {}).get('patchVer'), local_patch)
+    return c is not None and c < 0
+
 
 def pack_files_stale(meta):
     """patchVer 没变、但包内脚本与本机不一致 -> 也要重下一次包。
@@ -216,6 +190,12 @@ def pack_files_stale(meta):
 def apply_cdn_pack(meta):
     """只下汉化包（约 600KB），校验 sha256 后写入词典；页面不动。
     成功返回 True。"""
+    _st = load_state()
+    _lp = (_st.get('patchVer') or '').strip()
+    _cp = ((meta or {}).get('patchVer') or '').strip()
+    if cloud_pack_older(meta, _lp):
+        print(f'  ! 云端汉化包 {_cp} 比本机 {_lp} 旧，拒绝降级同步（本机词典与脚本保留）')
+        return False
     pkg = meta.get('package') or {}
     name = pkg.get('file') or ''
     if not name.endswith('.zip'):
@@ -610,7 +590,7 @@ def repack_zip():
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(dst, exist_ok=True)
     # 根目录只留启动器
-    for name in ('启动汉化版.cmd', '修复更新卡住.cmd'):
+    for name in ('启动汉化版.cmd',):
         src = os.path.join(PACK, name)
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(dst, name))
@@ -624,7 +604,7 @@ def repack_zip():
     app = os.path.join(dst, '工具')
     os.makedirs(app, exist_ok=True)
     for name in ('index.html', 'serve.ps1', 'boot.ps1', 'watch.ps1', 'import_decks.ps1',
-                 '检查更新.cmd', '导入卡组.cmd', '制作原理.txt', 'repair_page.ps1',
+                 '检查更新.cmd', '导入卡组.cmd', '制作原理.txt',
                  'patch-rules.json'):
         src = os.path.join(PACK_APP, name)
         if os.path.exists(src):
@@ -708,11 +688,18 @@ def main():
     # 以前会 curl 超时 + urllib 重试三次，白等两三分钟，最后还什么都没更新。
     # 本机页面一旦是打好的成品（contains FGC-TRACKER），就只同步汉化包里的脚本与词典，不重打页面。
     finished_page = ('FGC-TRACKER' in local_text) or ('fgct-js' in local_text)
+    _lp0 = (load_state().get('patchVer') or '').strip()
+    _cp0 = ((cdn or {}).get('patchVer') or '').strip()
+    cdn_older = cloud_pack_older(cdn, _lp0)
+    if cdn_older:
+        print(f'  云端汉化包 {_cp0} 比本机 {_lp0} 旧：不降级，跳过云端词典/脚本同步。')
     if finished_page and not remote_fp:
         print('  官方站点连不上，本机页面已是中文成品：只同步汉化包，跳过重打页面。')
-        if cdn and apply_cdn_pack(cdn):
+        if cdn and not cdn_older and apply_cdn_pack(cdn):
             save_state(cdn)
             print('  汉化包已同步（词典与补丁脚本），页面保持当前成品，可直接开玩。')
+        elif cdn_older:
+            print('  本机汉化包比云端新，保留本机词典与脚本，直接用现有页面。')
         else:
             print('  汉化包也没取到，本次不更新，直接用现有页面。')
         return
@@ -746,6 +733,10 @@ def main():
     cdn_stale = bool(want_build and (cdn or {}).get('gameBuild') and (cdn.get('gameBuild') != want_build))
     if cdn_stale and not have_page:
         print(f"  ! 云端汉化包还是旧构建（{cdn.get('gameBuild')}），官方已到 {want_build}；先整页重建，词典照旧应用。")
+    if cdn and have_page and cdn_older:
+        print(f'  云端汉化包 {_cp0} 比本机 {_lp0} 旧：不降级，页面已是最新构建，直接用本机词典。')
+        heal_game_page()
+        return
     if cdn and have_page:
         d = cdn.get('dictionary') or {}
         st = load_state()
@@ -792,10 +783,7 @@ def main():
         print('[2/6] 下载最新页面 ...')
         raw = None
         try:
-            if remote_fp:
-                raw = fetch_page_mirror(remote_fp)
-            if raw is None:
-                raw = fetch(ORIGIN + '/', timeout=120, tries=2)
+            raw = fetch(ORIGIN + '/', timeout=120, tries=2)
         except Exception as e:
             print(f'  官方页面拿不到（{str(e)[:90]}），本次跳过更新，仍用现有页面启动。')
             return
@@ -834,7 +822,7 @@ def main():
         if not os.path.exists(SRC):
             print('  ! 没拿到页面文件（网络中断或被安全软件拦了），本次放弃更新，仍用旧版启动。')
             return
-        if cdn and not fast_path:
+        if cdn and not fast_path and not cdn_older:
             # 整页下载成功但词典那一步可能单独失败（633KB 也会因抖动/校园网 502 挂掉）。
             # 这里再补一次：不下词典就重建，等于把旧词典又打一遍，页面看着更新了、卡文还是旧的。
             if apply_cdn_pack(cdn):
@@ -845,6 +833,17 @@ def main():
     if cdn:
         if fast_path:
             save_state(cdn)
+        elif cdn_older:
+            # 云端比本机旧、这次是自己重打了页面：保留本机补丁版本，字典用本机现有词典
+            keep = dict(cdn)
+            keep['patchVer'] = _lp0
+            if remote_version and remote_version != '?':
+                keep['gameVersion'] = remote_version
+            if remote_fp:
+                keep['gameBuild'] = remote_fp
+            keep['dictionary'] = {'names': len(load_json('zh_names.json')),
+                                  'texts': len(load_json('zh_text.json'))}
+            save_state(keep, source='local-pack')
         else:
             # 词典没下成：patchVer 保持旧值，让下次启动继续重试，
             # 否则「已是最新」会被写死，条目数又恰好相同的话就永远补不上。

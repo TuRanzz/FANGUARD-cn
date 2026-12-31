@@ -69,7 +69,7 @@ public class MainActivity extends Activity {
     private static final String HOST = "fanguard-d.pages.dev";
     private static final String TAG = "FANGUARD";
     /** 补丁器版本：patch.js / 词典 一变就改这里，让旧缓存作废（页面版本号不变时也能重打补丁）。 */
-    private static final String PATCH_VER = "p86-1100";
+    private static final String PATCH_VER = "p87-1100";
     /** 壳子协议版本（p82-shell 起）：2 = patch.js / guide.js / patch-ext.js / patch-rules.json 都可云端下发，
      *  并与云端 latest.json 的 minShell 握手；云端要求更高时只提示去 GitHub 下新版 APK。 */
     private static final int SHELL_API = 2;
@@ -88,15 +88,6 @@ public class MainActivity extends Activity {
     private static final String ORT_AUTO = "auto";
     private static final String ORIGIN = "https://" + HOST;
 
-    /**
-     * 页面第二源：自建镜像上的 index.html.gz（约 4 MB）。
-     * 官方页托管在 Cloudflare，国内经常只有 2 KB/s，23 MB 页面要下很久；
-     * 镜像走国内 VPS，几秒就回来。构建号对不上或镜像挂了就回退官方站。
-     */
-    private static final String[] MIRROR_BASES = {
-        "http://36.212.5.197:8888/page/",
-        "http://36.212.5.197:9000/page/",
-    };
     private static final String START_URL = ORIGIN + "/index.html";
     private static final String FALLBACK_URL = "file:///android_asset/index.html";
 
@@ -207,7 +198,7 @@ public class MainActivity extends Activity {
         boolean packDownloaded = false;
         if (packVer != null) {
             String have = readText(packInfo);
-            if (!packVer.equals(have)) {
+            if (!packVer.equals(have) && packIsNewer(packVer, have)) {
                 packDownloaded = downloadPack(packVer);  // 只下词典，下完先不写 packver
             }
         }
@@ -591,6 +582,31 @@ public class MainActivity extends Activity {
         return v;
     }
 
+    /** 补丁版本 p87-1100 解析成 [补丁号, 页码]；解析不了返回 null。 */
+    private static int[] parsePackTag(String s) {
+        if (s == null) return null;
+        Matcher m = Pattern.compile("(?i)^\\s*p(\\d+)(?:-(\\d+))?").matcher(s);
+        if (!m.find()) return null;
+        int a = 0, b = 0;
+        try {
+            a = Integer.parseInt(m.group(1));
+            if (m.group(2) != null && !m.group(2).isEmpty()) b = Integer.parseInt(m.group(2));
+        } catch (Throwable t) {
+            return null;
+        }
+        return new int[]{a, b};
+    }
+
+    /** 云端补丁版本是否比已应用的新（本地更高时绝不降级）；任一边解析不了时退回「不相等」。 */
+    private static boolean packIsNewer(String cloud, String local) {
+        if (local == null || local.isEmpty()) return true;
+        if (cloud == null || cloud.equals(local)) return false;
+        int[] a = parsePackTag(cloud), b = parsePackTag(local);
+        if (a == null || b == null) return !cloud.equals(local);
+        if (a[0] != b[0]) return a[0] > b[0];
+        return a[1] > b[1];
+    }
+
     /** 云端汉化包版本号（latest.json 的 patchVer）；拿不到返回 null，此时完全按老流程走。 */
     private String fetchPackVersion() {
         String json = httpGet(CDN_BASE + "latest.json?t=" + System.currentTimeMillis(), 32, 15000, 20000, 2);
@@ -921,37 +937,9 @@ public class MainActivity extends Activity {
     private volatile String lastHttpError = null;
 
 
-    /** 取官方原始页：先试镜像（4 MB / 几秒），失败才去官方站（23 MB / 可能几 KB/s）。 */
+    /** 取官方原始页（唯一来源：官方站）。 */
     private String fetchRawPage() {
-        String html = fetchRawPageFromMirror();
-        if (html != null) return html;
         return httpGet(ORIGIN + "/");
-    }
-
-    private String fetchRawPageFromMirror() {
-        if (liveBuild == null || liveBuild.length() != 16) return null;
-        for (String base : MIRROR_BASES) {
-            long t = System.currentTimeMillis();
-            try {
-                String meta = httpGet(base + "meta.json?t=" + t, 20, 5000, 8000, 1);
-                if (meta == null) continue;
-                // meta.json 里的 build 值就是 16 位构建号，直接找它，省掉 JSON 解析
-                if (meta.indexOf(liveBuild) < 0 || meta.indexOf("build") < 0) {
-                    Log.i(TAG, "mirror " + base + " is stale, fallback to origin");
-                    continue;
-                }
-                byte[] gz = httpGetBytes(base + "index.html.gz?t=" + t, 15000, 120000, 2, 500000);
-                if (gz == null) continue;
-                String out = gunzip(gz);
-                if (out != null && out.length() > 15000000) {
-                    Log.i(TAG, "page from mirror " + base + " (" + out.length() + " chars)");
-                    return out;
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "mirror " + base + " failed: " + e);
-            }
-        }
-        return null;
     }
 
     private String gunzip(byte[] data) {
@@ -969,44 +957,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 取二进制（镜像的 gz 用），与 httpGet 同款重试逻辑。 */
-    private byte[] httpGetBytes(String url, int connectTimeout, int readTimeout, int tries, int minLen) {
-        String reason = null;
-        for (int attempt = 1; attempt <= tries; attempt++) {
-            HttpURLConnection c = null;
-            try {
-                c = (HttpURLConnection) new URL(url).openConnection();
-                c.setConnectTimeout(connectTimeout);
-                c.setReadTimeout(readTimeout);
-                c.setRequestProperty("Cache-Control", "no-cache");
-                c.setRequestProperty("User-Agent", "FANGUARD-cn");
-                c.setInstanceFollowRedirects(true);
-                int code = c.getResponseCode();
-                if (code != 200) {
-                    reason = "HTTP " + code;
-                } else {
-                    InputStream in = c.getInputStream();
-                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-                    in.close();
-                    byte[] out = bos.toByteArray();
-                    if (out.length >= minLen) return out;
-                    reason = "short " + out.length;
-                }
-            } catch (Exception e) {
-                reason = e.getClass().getSimpleName();
-            } finally {
-                if (c != null) c.disconnect();
-            }
-            lastHttpError = reason;
-            if (attempt < tries) {
-                try { Thread.sleep(1000L * attempt); } catch (InterruptedException ignored) { }
-            }
-        }
-        return null;
-    }
     private String httpGet(String url) { return httpGet(url, 1000000); }
 
     private String httpGet(String url, int minLen) { return httpGet(url, minLen, 20000, 240000, 4); }

@@ -1,5 +1,5 @@
-﻿param([int]$Port = 8848)
-$FG_PATCH_TAG = 'p86-1100'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
+param([int]$Port = 8848)
+$FG_PATCH_TAG = 'p87-1100'   # 本包内置补丁版本号（boot 自愈识别同版新版用）
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
@@ -212,6 +212,36 @@ function Get-PageVersion {
 
 
 
+# 语义化比较补丁版本（p87-1100 比 p86-1100 新）：返回 1 表示第一个更新，-1 更旧，0 相同；
+# 解析不了返回 $null（退回字符串比较）。本地版本高于云端时，所有云端同步都必须跳过，绝不能被云端降级。
+
+function Compare-PatchTag {
+
+    param([string]$A, [string]$B)
+
+    if (-not $A -or -not $B) { return $null }
+
+    $ma = [regex]::Match($A, '(?i)^p(\d+)(?:-(\d+))?')
+
+    $mb = [regex]::Match($B, '(?i)^p(\d+)(?:-(\d+))?')
+
+    if (-not $ma.Success -or -not $mb.Success) { return $null }
+
+    $na = [int]$ma.Groups[1].Value; $nb = [int]$mb.Groups[1].Value
+
+    if ($na -ne $nb) { return [Math]::Sign($na - $nb) }
+
+    $sa = 0; $sb = 0
+
+    if ($ma.Groups[2].Success -and $ma.Groups[2].Value) { $sa = [int]$ma.Groups[2].Value }
+
+    if ($mb.Groups[2].Success -and $mb.Groups[2].Value) { $sb = [int]$mb.Groups[2].Value }
+
+    return [Math]::Sign($sa - $sb)
+
+}
+
+
 function Get-PageBuildId {
 
     param([string]$Path)
@@ -291,8 +321,15 @@ if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
 
     }
 
-    $packChanged = ($cdnPatch -and ($cdnPatch -ne $localPatch))
-    Write-FgLog 'INFO' 'CDN' ('patchVer 云端=' + $cdnPatch + ' | 本地(.cdn_state.json)=' + $localPatch + ' | 需更新词典包=' + $packChanged + ' | state文件存在=' + (Test-Path -LiteralPath $statePath))
+    $fgPackCmp = $null
+    try { $fgPackCmp = Compare-PatchTag $cdnPatch $localPatch } catch { }
+    $cloudOlder = (($null -ne $fgPackCmp) -and ($fgPackCmp -lt 0))
+    $packChanged = [bool]($cdnPatch -and ($cdnPatch -ne $localPatch) -and (-not $cloudOlder))
+    Write-FgLog 'INFO' 'CDN' ('patchVer 云端=' + $cdnPatch + ' | 本地(.cdn_state.json)=' + $localPatch + ' | 需更新词典包=' + $packChanged + ' | 云端更旧=' + $cloudOlder + ' | state文件存在=' + (Test-Path -LiteralPath $statePath))
+    if ($cloudOlder) {
+        Write-FgLog 'INFO' 'CDN' ('云端汉化包 ' + $cdnPatch + ' 比本机 ' + $localPatch + ' 旧：不降级，跳过词典/扩展/脚本/启动器同步')
+        Write-Host ('  云端汉化包 ' + $cdnPatch + ' 比本机 ' + $localPatch + ' 旧，跳过云端同步（不降级）。') -ForegroundColor DarkGray
+    }
 
     # ---------- 页面已是成品：只发 index.html 就够，不再为词典版本号去重建 ----------
     # index.html 里一旦带 FGC-TRACKER 标记，说明这一页已经是打好中文的成品（中文与补丁脚本都
@@ -328,7 +365,7 @@ if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
     try {
 
 
-        if ($cdnPatch -and $r2 -and $r2.Content) {
+        if ($cdnPatch -and $r2 -and $r2.Content -and (-not $cloudOlder)) {
 
 
             $mExt = [regex]::Match([string]$r2.Content, '"extSha256"\s*:\s*"([0-9a-f]{64})"')
@@ -391,7 +428,7 @@ if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
     try {
 
 
-        if ($cdnPatch -and $r2 -and $r2.Content) {
+        if ($cdnPatch -and $r2 -and $r2.Content -and (-not $cloudOlder)) {
 
 
             $mRul = [regex]::Match([string]$r2.Content, '"rulesSha256"\s*:\s*"([0-9a-f]{64})"')
@@ -454,7 +491,7 @@ if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
     # ---------- 文件级自愈：注入脚本本体（build_zh.py）过期也要拉一次 ----------
     # 只比 patchVer 会漏掉一种情况：版本号没变、但注入逻辑（汉化文本之外的界面与
     # 计数器补丁）改了，老机器就一直拿旧脚本重打页面，新功能永远出不来。
-    if ($cdnPatch -and -not $packChanged) {
+    if ($cdnPatch -and -not $packChanged -and (-not $cloudOlder)) {
 
         try {
 
@@ -515,7 +552,7 @@ if ((-not $offlineFlag) -and $hasUpdPy -and $hasPyExe) {
     # 成品页的中文和补丁脚本都烧在页面里，不需要重打页面；但启动器本身的修复必须还能下来，
     # 否则成品页不会去跑 update.py，以后改了 serve.ps1 就永远送不到人。
     # 这里只覆盖两个文件，几百 KB 以内，不碰页面、不碰词典、不碰卡组。
-    if ($pageFinished -and $cdnPatch -and $r2 -and $r2.Content) {
+    if ($pageFinished -and $cdnPatch -and $r2 -and $r2.Content -and (-not $cloudOlder)) {
         try {
             $mServ = [regex]::Match([string]$r2.Content, '"selfupdate/serve\.ps1"\s*:\s*\{[^}]*?"sha256"\s*:\s*"([0-9a-f]{64})"')
             $mUpd2 = [regex]::Match([string]$r2.Content, '"selfupdate/update\.py"\s*:\s*\{[^}]*?"sha256"\s*:\s*"([0-9a-f]{64})"')

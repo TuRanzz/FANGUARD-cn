@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
 $root = $PSScriptRoot
 if (-not $root) { $root = Split-Path -Parent $MyInvocation.MyCommand.Path }
 
@@ -135,6 +135,20 @@ function Get-Text([string]$url) {
   } catch { $sw.Stop(); Write-FgLog 'WARN' 'NET' ('IWR 失败 url=' + $url + ' 耗时=' + $sw.ElapsedMilliseconds + 'ms 异常=' + $_.Exception.Message); return $null }
 }
 
+function Compare-PatchTag {
+  param([string]$A, [string]$B)
+  if (-not $A -or -not $B) { return $null }
+  $ma = [regex]::Match($A, '(?i)^p(\d+)(?:-(\d+))?')
+  $mb = [regex]::Match($B, '(?i)^p(\d+)(?:-(\d+))?')
+  if (-not $ma.Success -or -not $mb.Success) { return $null }
+  $na = [int]$ma.Groups[1].Value; $nb = [int]$mb.Groups[1].Value
+  if ($na -ne $nb) { return [Math]::Sign($na - $nb) }
+  $sa = 0; $sb = 0
+  if ($ma.Groups[2].Success -and $ma.Groups[2].Value) { $sa = [int]$ma.Groups[2].Value }
+  if ($mb.Groups[2].Success -and $mb.Groups[2].Value) { $sb = [int]$mb.Groups[2].Value }
+  return [Math]::Sign($sa - $sb)
+}
+
 function Get-ShaOf([string]$json, [string]$name) {
   $pat = '"' + [regex]::Escape($name) + '"\s*:\s*\{[^}]*?"sha256"\s*:\s*"([0-9a-f]{64})"'
   $m = [regex]::Match($json, $pat)
@@ -233,7 +247,19 @@ if (Test-Path -LiteralPath (Join-Path $root 'offline.txt')) {
         @('selfupdate/serve.ps1', $sv),
         @('selfupdate/update.py', $up)
       )
+      $fgBootCldTag = ''
+      try { $fgBootCldTag = [regex]::Match($j, '"patchVer"\s*:\s*"([^"]+)"').Groups[1].Value } catch { }
+      $fgBootLocTag = ''
+      if (Test-Path -LiteralPath $sv) { try { $fgBootLocTag = [regex]::Match([IO.File]::ReadAllText($sv), "FG_PATCH_TAG\s*=\s*'([^']+)'").Groups[1].Value } catch { } }
+      $fgBootCmp = $null
+      try { $fgBootCmp = Compare-PatchTag $fgBootCldTag $fgBootLocTag } catch { }
+      $fgBootCloudOlder = (($null -ne $fgBootCmp) -and ($fgBootCmp -lt 0))
+      if ($fgBootCloudOlder) {
+        Write-FgLog 'INFO' 'BOOT' ('云端补丁 ' + $fgBootCldTag + ' 比本机 ' + $fgBootLocTag + ' 旧：跳过启动器文件覆盖（不降级）')
+        Write-Host '  云端补丁版本比本机旧，跳过启动器覆盖（不降级）。' -ForegroundColor DarkGray
+      }
       $fixed = 0
+      if (-not $fgBootCloudOlder) {
       foreach ($p in $pairs) {
         $key = $p[0]; $path = $p[1]
         $want = Get-ShaOf $j $key
@@ -267,6 +293,7 @@ if (Test-Path -LiteralPath (Join-Path $root 'offline.txt')) {
             Write-FgLog 'ERR' 'BOOT' ('云端清单没有 file 字段，无法更新 ' + $key)
           }
         }
+      }
       }
       if ($fixed -eq 0) { Write-Host '  启动器已是最新。' -ForegroundColor DarkGray }
       Write-FgLog 'INFO' 'BOOT' ('启动器自愈结束：更新文件数=' + $fixed)
